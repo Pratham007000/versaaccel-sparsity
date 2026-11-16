@@ -6,7 +6,8 @@ accelerators**, built on the VersaAccel reconfigurable PE array (16×16, 256 PEs
 Every number here is regenerated from code in this repository (see *Reproducing*); the full
 record of each one, with its source file and command, is
 **[`PROJECT_REPORT.md`](PROJECT_REPORT.md)**. New to the project? Start with
-**[`PROJECT_STORY.md`](PROJECT_STORY.md)** — the whole project in plain language, in order.
+**[`PROJECT_SUMMARY.md`](PROJECT_SUMMARY.md)** — one page, plain language — then
+**[`PROJECT_STORY.md`](PROJECT_STORY.md)** for the whole project in order.
 
 It asks when switching dataflow per layer is worth building, and finds that the answer is set
 less by *how many* zeros a workload has than by *where they are* relative to the array's tile

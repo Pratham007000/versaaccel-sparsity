@@ -329,6 +329,13 @@ startup, using a hardware block. Our §2.8 reorders *output channels* across the
 to create whole skippable steps, with no hardware. So it is related but different, and its
 finding that savings shrink on bigger arrays independently supports our tile-size window.
 
+**Publishing the code (10 November 2026).** The project went public at
+`github.com/Pratham007000/versaaccel-sparsity` under the MIT licence. What is published is a
+*snapshot* of the current state, not the working history: the copyrighted VersaAccel TCAD
+paper is excluded, and the PDK path is left as a placeholder so the synthesis scripts run on
+any machine. A reader can clone it, regenerate every number with one script, and re-run the
+hardware tests. The local working repository stays private and is never pushed there.
+
 ---
 
 ## Part 11 — Where things stand: then and now
@@ -361,7 +368,7 @@ what didn't work and why.
 2. Decide the venue and authors, and lift the hold on writing.
 3. Optional strengtheners (about a day plus one Genus run each): a faster VersaAccel clock, a
    leaner reshape design, a fairer SIGMA energy test.
-4. Submission admin: code licence, push the repository, final citations.
+4. Submission admin: final citations. *(Licence and public repository: done, 10 Nov 2026.)*
 5. Write the paper, leading with *structure, not count*.
 
 ---
