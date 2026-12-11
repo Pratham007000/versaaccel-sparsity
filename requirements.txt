@@ -20,6 +20,19 @@ transformers==5.17.0
 datasets==5.0.1            # sst2 via "nyu-mll/glue" (canonical id required by datasets>=3)
 openpyxl==3.1.5
 pillow==10.4.0
+scipy==1.15.2
+tokenizers==0.23.2         # transformers' tokenizer backend (TinyLlama, BERT, OPT)
+huggingface_hub==1.33.0
+safetensors==0.8.0
+
+# Model and dataset snapshots (Hugging Face hub revisions the results were produced with;
+# see DATA_AND_LICENSES.md for licences):
+#   TinyLlama/TinyLlama_v1.1     ff3c701f2424c7625fdefb9dd470f45ef18b02d6   (pre-submission C4, 2.9c-d)
+#   bert-base-uncased            86b5e0934494bd15c9632b12f734a8a67f723594
+#   facebook/opt-125m            1f9886ce095904096e22b0f4d9e7ba932fa7df2a   (B9)
+#   Salesforce/wikitext          b08601e04326c79dfdd32d625aee71d232d685c3   (wikitext-2-raw-v1)
+#   nyu-mll/glue                 bcdcba79d07bc864c1c254ccfcedcce55bcc9a8c   (sst2)
+# torchvision weights: ResNet50_Weights.IMAGENET1K_V2, MobileNet_V2_Weights.IMAGENET1K_V2 (B9)
 
 # Not Python packages, but required:
 #   Icarus Verilog 13.0 (iverilog/vvp)  -- every RTL bench and experiments/*_rtl.py

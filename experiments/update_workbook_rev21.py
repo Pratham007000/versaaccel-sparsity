@@ -193,8 +193,164 @@ def all_results(ws):
     for r in (54, 55):
         ws.cell(row=r, column=1).font = Font()
     ws.cell(row=37, column=9, value="Synthesised at the slow corner: 45,133 µm², 2.4% of VersaAccel (§7.15).")
+    ws.cell(row=49, column=9, value="Confirmed at 200 inputs on two independent samples (B14): every number within "
+            "0.6 pts. It is about the shared-operand skip mechanism, not the Gustavson dataflow. Independent support: "
+            "ISQED 2026 (Chaitanya, Bhargav & Rao) finds its skipping gain shrinks from 5–32% on 4×4 tiles to 3–8% on "
+            "a monolithic 16×16 array (their Figs. 9–10).")
+    ws.cell(row=50, column=9, value="PRIOR ART: exact channel permutation with surrounding layers adjusted is Pool & "
+            "Yu (NeurIPS 2021); block-zero reordering is GMR / VARA / SMaT. Closest: ISQED 2026 (Chaitanya, Bhargav & "
+            "Rao) reorders the REDUCTION dimension inside each 4×4 tile with a hardware pre-processing block (+18% "
+            "area) to trim the skew fill — a different axis and objective. Ours reorders OUTPUT CHANNELS across the "
+            "network (residual / attention constraints, verified exact) to create whole skippable k-steps, with no "
+            "hardware. Measured on the RTL (B13): accounting exact on 48 slices, 245,760 outputs correct; +7.5 ± 0.3 "
+            "pts per image at 200 inputs × 2 samples (B14).")
     ws.cell(row=51, column=9, value="Synthesis (§7.15): a square + tall array costs +20.6% area — a net gain per "
             "area on pruned BERT (1.16×), a loss on pruned ResNet (0.93×); the three-shape array loses everywhere.")
+
+
+TOP = {  # Top Highlights rows superseded by Rev 20-21
+    6: ["NEW — Tile orientation follows the zeros (architectural, narrowed by synthesis)",
+        "1.40× pruned BERT on the RTL's reshapeable array (wrong orientation 0.85×); square + tall costs +20.6% area, "
+        "1.16× per area on pruned BERT, 0.93× on pruned ResNet",
+        "Turns reconfigurability into a structure mechanism, and the synthesis result says exactly where it pays: "
+        "weight-pruned Transformers. Honest scoping a reviewer trusts.",
+        "Choosing each layer's tile orientation by which operand holds its zeros is worth up to 1.40×; built as a "
+        "square + tall array it costs 20.6% area and pays per area on weight-pruned Transformers."],
+    11: ["NEW — The fill was capping the skip saving; amortised in RTL",
+         "Skip saving 11.2% → 24.3% (ResNet), 12.2% → 25.2% (BERT); +4.5% area. Streamed load 1.33× end to end, +2.6% area",
+         "Turns a stated hardware limit into a verified, cheap fix; the limit was the implementation's, not the "
+         "dataflow's. Exact cycle model, 0 errors in 3.7M checks.",
+         "Pipelining tiles through the array pays the skew fill once per GEMM, roughly doubling the zero-skip saving on "
+         "real pruned layers for 4.5% area; streaming activations hides compute behind the load (within 1.6%)."],
+    13: ["Greedy is optimal; the switch cost is measured",
+         "Switch ≤ 9 cycles on the RTL (vs a 100–250 estimate): greedy exactly optimal; look-ahead only above ~265% of a layer",
+         "Removes the need for look-ahead hardware, with the switch cost measured rather than assumed.",
+         "Switching configuration costs at most 9 cycles on the RTL, so a greedy policy is exactly optimal; look-ahead "
+         "would need switches ~11,000× costlier."],
+    15: ["Flexibility is cheap in silicon (slow corner, 45 nm)",
+         "PE array + networks 1.20× the whole systolic array; Benes + reduction 0.6%, CPE 2.4%; ~430 MHz (systolic ~475, SIGMA ~395)",
+         "Answers the reviewer's first question — what does reconfigurability cost? — with measured, like-for-like synthesis.",
+         "At the 45 nm slow corner the reconfigurable datapath is 1.20× the area of an entire systolic array, its "
+         "routing networks 0.6% of the design, and it runs at ~430 MHz."],
+}
+
+
+def tile_shape(ws):
+    """Rows 5-24 were built (Rev 17) with the fixed-16x16 column doubled and the fit column
+    scored inconsistently, which doubled every speedup on the sheet. Recompute D-F exactly as
+    section 2.9 does: held-out skip cycles; FIT picks each layer's shape by calibration dense
+    cycles, STRUCTURE by calibration skip cycles."""
+    import pandas as pd
+    d = pd.read_csv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "results", "tile_shape.csv"))
+    d = d[d.kind == "virtual"]
+    order = ["bert_pruned90", "resnet50_pruned90", "resnet50_dense", "resnet50_nm24", "bert_dense"]
+    r = 5
+    for m in order:
+        x = d[d.model == m]
+        ref = x[(x.NR == 16) & (x.variant == "original")].skip.sum()
+        for var in ("original", "wshared"):
+            for cap in (None, 40):
+                y = x[x.variant == var]
+                if cap is not None:
+                    y = y[(y.NR + y.NC) <= cap]
+                fit = y.loc[y.groupby("layer").cal_dense.idxmin()].skip.sum()
+                st = y.loc[y.groupby("layer").cal_skip.idxmin()].skip.sum()
+                assert ws.cell(row=r, column=1).value == m, (r, m)
+                for col, v in zip((4, 5, 6), (ref, fit, st)):
+                    ws.cell(row=r, column=col, value=int(v)).font = copy.copy(BLUE)
+                r += 1
+    ws["A2"] = ("Source: results/tile_shape.csv (16 images / 24 sentences). Held-out skip cycles: fixed 16×16, and "
+                "per-layer shapes chosen on calibration inputs by dimension FIT or by sparsity STRUCTURE. Corrected "
+                "2026-11-19: an earlier build doubled the fixed-16×16 column. Matches PROJECT_REPORT §2.9.")
+    for row in ws.iter_rows():
+        for c in row:
+            if isinstance(c.value, str) and c.value.startswith("Not yet measured"):
+                c.value = ("Hardware cost (Genus, §7.15): a square + tall array costs +20.6% area and pays per area only "
+                           "on weight-pruned Transformers (1.16× pruned BERT, 0.93× pruned ResNet); three shapes cost "
+                           "+43–57% and lose everywhere.")
+
+
+NEXT = [
+    ("Skip the load (k-slice-aligned compression)",
+     "Our pipelined design is now limited by loading data, not computing, so we'd store activations in a compressed "
+     "format whose unit is the array's skip unit (the k-slice) and never send all-zero slices, cutting the load by "
+     "roughly the 20–30% of k-slices that are all-zero on real ResNet layers.",
+     "Attacks the real bottleneck: streamed ResNet runs within 1.6% of the load alone (Fill & Streaming sheet)",
+     "Element-level formats (Eyeriss RLC, bitmap formats, SparTen); tile-edge-aligned version not found",
+     "~1 day go/no-go from traces; then RTL", "Yes, one run"),
+    ("Structure monitor (\"measure, don't predict\")",
+     "Instead of the learned predictor (which matches a constant), a small popcount unit reads the zero bitmaps the "
+     "hardware already builds during the load and picks the tile orientation or skip policy exactly, for each layer, "
+     "with no training.",
+     "Replaces the CPE (2.4% area) with a tiny exact unit; turns the negative predictor result into a design rule",
+     "SparseDroop (bitmap popcount, for droop); SCALER, Misam (learned runtime choice); exact bitmap-driven choice not found",
+     "2–3 days RTL", "Yes, short run"),
+    ("Structure-aware cost-model term",
+     "We'd replace the cost model's sparsity term (which we showed is wrong in both directions) with one computed from "
+     "measured zero-structure statistics, validated against our cycle-exact RTL, so other cost-modelling work can use it.",
+     "Cheap: data and RTL validation already exist; a reusable modelling contribution",
+     "Sparseloop (density / assumed-structure models)", "~2 days", "No"),
+    ("Grouped skipping",
+     "We'd split each tile edge into small groups that skip zeros independently, aiming to get small-tile skip rates on "
+     "a large array, and map the whole design space between a plain systolic array and SIGMA with synthesis cost at "
+     "each group size.",
+     "Resolves our own tile-size tension (§2.7); skip saving 37% at edge 4 vs 19% at edge 16 on ResNet",
+     "S2Engine (per-PE), IBM US11669489 (per-row), SPOTS (whole array): frame as a design-space study",
+     "~1 day go/no-go; then ~1–2 weeks RTL", "Yes, one batch"),
+    ("Causal-attention skipping",
+     "In decoder Transformers like OPT, the masked half of every attention matrix is known to be zero, so we'd skip those "
+     "k-slices deterministically. Together with OPT's measured ReLU sparsity, that gives a positive Transformer result "
+     "where per-layer selection currently gains nothing.",
+     "Fixes the negative Transformer half of the story; OPT fc2 already shows 27–55% realisable skipping",
+     "Block-sparse / masked attention kernels on GPUs (FlashAttention-style)", "~2–3 days analysis + RTL", "Optional"),
+    ("Skip-or-gate energy",
+     "Zeros that can't be skipped (their k-slice isn't entirely zero) would have their multiplier gated using the same "
+     "bitmaps, saving energy, and we'd measure the split between skipped and gated zeros with one Genus power run.",
+     "Completes the energy story: ~20% of steps skipped, ~30% more operands gateable",
+     "Zero-gating is known (Eyeriss); the measured split is the contribution", "~2 days", "Yes, power run"),
+]
+
+
+def next_work(wb):
+    name = "Proposed Next Work"
+    if name in wb.sheetnames:
+        del wb[name]
+    ws = wb.create_sheet(name)
+    put(ws, 1, ["Proposed next work — new ideas to strengthen novelty"], TITLE)
+    put(ws, 2, ["Ranked by expected value for the effort. Prior-art notes from the 2026-11 literature check; each needs a "
+                "targeted search before it is built. None of these results exist yet."])
+    put(ws, 4, ["Rank", "Idea", "One-line description (for the professor)", "Why it matters", "Prior art to check",
+                "Effort", "Needs Genus?"], BOLD)
+    for i, row in enumerate(NEXT):
+        put(ws, 5 + i, [i + 1] + list(row), fill=(GREEN if i < 2 else None))
+        ws.cell(row=5 + i, column=1).font = Font()
+    put(ws, 12, ["Suggested order: go/no-go analyses for 1 and 2 first (about a day each, no RTL), then build the "
+                 "one or two with the strongest numbers."])
+    from openpyxl.styles import Alignment
+    widths = {"A": 6, "B": 30, "C": 70, "D": 45, "E": 45, "F": 22, "G": 14}
+    for col, w in widths.items():
+        ws.column_dimensions[col].width = w
+    for r in range(4, 11):
+        for c in range(1, 8):
+            ws.cell(row=r, column=c).alignment = Alignment(wrap_text=True, vertical="top")
+    sm = wb["Summary"]
+    for row in sm.iter_rows():
+        for c in row:
+            if c.value == "RTL Verification" and c.column == 1:
+                r = c.row
+                if sm.cell(row=r + 1, column=1).value != name:
+                    sm.insert_rows(r + 1)
+                    sm.cell(row=r + 1, column=1, value=name)
+                    sm.cell(row=r + 1, column=3, value="Six proposed ideas to strengthen novelty, with a one-line "
+                            "description, prior art to check, effort and whether Genus is needed.")
+                return
+
+
+def top(ws):
+    for r, vals in TOP.items():
+        for j, v in enumerate(vals):
+            ws.cell(row=r, column=2 + j, value=v)
 
 
 def summary(ws):
@@ -225,6 +381,9 @@ def main():
     fill_streaming(wb["Fill & Streaming"])
     all_results(wb["All Results"])
     summary(wb["Summary"])
+    top(wb["Top Highlights"])
+    tile_shape(wb["Tile Shape"])
+    next_work(wb)
     wb.save(PATH)
     print(f"updated {PATH}")
 

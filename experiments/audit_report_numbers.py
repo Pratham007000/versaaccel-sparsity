@@ -116,6 +116,69 @@ def checks():
     yield "3.4", "selection over fixed D-M-R, all 15", f"{(w['D-M-R'] / w.oracle).mean():.2f}×", "prior_art_comparison.csv"
 
 
+    # --- pre-submission weeks 1-3 (§2.9b-d): the numbers the paper will quote ---
+    vp = R("tile_shape_vs_prior.csv").set_index("model")
+    for mname, col in (("bert_pruned90", "ours_static_rule"), ("resnet50_pruned90", "ours_static_rule"),
+                       ("resnet50_pruned90", "ours_profiled"), ("resnet50_pruned90", "spots_style"),
+                       ("bert_pruned90", "ours_profiled_regrouped"), ("resnet50_pruned90", "ours_profiled_regrouped")):
+        yield "2.9b", f"{col}, {mname}", f"{vp.loc[mname, col]:.3f}", "tile_shape_vs_prior.csv"
+    po = R("tile_shape_policies.csv").set_index(["model", "variant"])
+    for col in ("ours_static_rule", "ours_profiled"):
+        x = po.loc[("resnet50_pruned90", "original")]
+        b = "**" if col == "ours_static_rule" else ""
+        yield "2.9c", f"{col} with 95% CI, resnet50_pruned90", \
+            f"{b}{x[col]:.3f}{b} [{x[col + '_lo']:.3f}, {x[col + '_hi']:.3f}]", "tile_shape_policies.csv"
+    for v in ("magnitude50", "wanda50", "wanda24"):
+        yield "2.9c", f"TinyLlama {v}, profiled", f"{po.loc[('tinyllama_' + v, 'original'), 'ours_profiled']:.3f}", "tile_shape_policies.csv"
+    pp = R("llm_pruning_ppl.csv").set_index("model")
+    for v in ("dense", "magnitude50", "wanda50", "wanda24"):
+        yield "2.9c", f"TinyLlama {v} perplexity", f"| {pp.loc['tinyllama_' + v, 'ppl']:.1f} |", "llm_pruning_ppl.csv"
+    se = R("tile_shape_sens.csv").set_index(["model", "pes"])
+    yield "2.9c", "static rule, ResNet 70%, 256 PEs", f"**{se.loc[('resnet50_pruned70', 256), 'static_rule']:.3f}**", "tile_shape_sens.csv"
+    yield "2.9c", "profiled, BERT 90%, 256 / 1024 PEs", \
+        f"{se.loc[('bert_pruned90', 256), 'profiled']:.3f} / {se.loc[('bert_pruned90', 1024), 'profiled']:.3f}", "tile_shape_sens.csv"
+    rg = R("llm_regroup.csv"); rg = rg[rg.layer != "__check__"]
+    for v in ("magnitude50", "wanda50", "wanda24"):
+        y = rg[rg.model == "tinyllama_" + v]
+        val = y[y.NR == 16].W.sum() / y.groupby("layer").W_regrouped.min().sum()
+        yield "2.9d", f"TinyLlama {v}, shape + regrouping", f"{val:.3f} |", "llm_regroup.csv"
+    gb = R("genus_batch12_builds.csv").set_index("build")
+    ref = gb.loc["versaaccel_amortise", "cell_um2"]
+    yield "2.9e", "reshape build area vs AMORTISE", f"+{(gb.loc['versaaccel_amortise_reshape', 'cell_um2'] / ref - 1) * 100:.1f}%", "genus_batch12_builds.csv"
+    yield "2.9e", "combined build area vs AMORTISE", f"+{(gb.loc['versaaccel_best', 'cell_um2'] / ref - 1) * 100:.1f}%", "genus_batch12_builds.csv"
+    yield "2.9e", "reshape build slack", f"{gb.loc['versaaccel_amortise_reshape', 'slack_ps']:.1f} ps".replace("-", "−"), "genus_batch12_builds.csv"
+    gp = R("genus_batch12_power.csv").set_index(["build", "window"]).pJ_per_mac
+    for w in ("dense_g1", "dense_g2", "pruned90_g1", "pruned90_g2"):
+        r = gp[("versaaccel_amortise_reshape", w + "_s0_on")] / gp[("versaaccel_amortise", w + "_s0_on")]
+        yield "2.9e", f"reshape / fixed energy, {w}", f"{r:.3f}", "genus_batch12_power.csv"
+    yield "2.9e", "zero-gated systolic, 90% pruned", f"{gp[('systolic_zgate', 'pruned90')]:.3f}", "genus_batch12_power.csv"
+    g13 = R("genus_batch13_builds.csv").set_index("build")
+    yield "2.9f", "square + tall area vs AMORTISE", f"+{(g13.loc['versaaccel_amortise_tall', 'cell_um2'] / g13.loc['versaaccel_amortise', 'cell_um2'] - 1) * 100:.1f}%", "genus_batch13_builds.csv"
+    p13 = R("genus_batch13_power.csv").set_index(["build", "window"]).pJ_per_mac
+    yield "2.9f", "tall / square, pruned g1", f"pruned {p13[('versaaccel_amortise_tall', 'pruned90_g1_s2_on')] / p13[('versaaccel_amortise_tall', 'pruned90_g1_s0_on')]:.3f}", "genus_batch13_power.csv"
+    yield "2.9f", "zero-gated systolic, 90% pruned (fixed RTL)", f"{p13[('systolic_zgate', 'pruned90')]:.3f}", "genus_batch13_power.csv"
+    g14 = R("genus_batch14_builds.csv").set_index(["build", "clock_ns"])
+    for c in (2.6, 2.7):
+        af, at = g14.loc[("versaaccel_amortise", c), "cell_um2"], g14.loc[("versaaccel_amortise_tall", c), "cell_um2"]
+        yield "2.9g", f"square + tall overhead at {c} ns", f"+{(at / af - 1) * 100:.1f}%", "genus_batch14_builds.csv"
+        yield "2.9g", f"perf/area pruned BERT at {c} ns", f"{1.26 * af / at:.3f}", "genus_batch14_builds.csv"
+    g15 = R("genus_batch15_builds.csv").set_index(["build", "clock_ns"])
+    fixed = {2.5: g15.loc[("versaaccel_amortise", 2.5), "cell_um2"], 2.7: g14.loc[("versaaccel_amortise", 2.7), "cell_um2"]}
+    for c in (2.5, 2.7):
+        at = g15.loc[("versaaccel_amortise_tall", c), "cell_um2"]
+        yield "2.9i", f"square + tall overhead at {c} ns (index fix)", f"+{(at / fixed[c] - 1) * 100:.1f}%", "genus_batch15_builds.csv"
+        yield "2.9i", f"perf/area pruned BERT at {c} ns (index fix)", f"{1.26 * fixed[c] / at:.3f}", "genus_batch15_builds.csv"
+    pe = g15.loc[("versaaccel_amortise_tall", 2.5), "pe_array_um2"] / g15.loc[("versaaccel_amortise", 2.5), "pe_array_um2"]
+    yield "2.9i", "PE array, tall / fixed at 2.5 ns", f"+{(pe - 1) * 100:.1f}%", "genus_batch15_builds.csv"
+    g16 = R("genus_batch16_builds.csv").set_index(["build", "clock_ns"])
+    for c in (2.5, 2.7):
+        ab = g16.loc[("versaaccel_amortise_reshape", c), "cell_um2"]
+        yield "2.9i", f"bidirectional overhead at {c} ns (index fix)", f"+{(ab / fixed[c] - 1) * 100:.1f}%", "genus_batch16_builds.csv"
+        yield "2.9i", f"bidirectional perf/area pruned BERT at {c} ns", f"{1.26 * fixed[c] / ab:.3f}", "genus_batch16_builds.csv"
+    em = R("energy_model_fit.csv")
+    yield "2.9e", "energy model, max held-out error", f"{em.heldout_err.abs().max() * 100:.0f}% on reshaped", "energy_model_fit.csv"
+
+
 def main():
     rows, bad = [], 0
     for sec, what, text, src in checks():

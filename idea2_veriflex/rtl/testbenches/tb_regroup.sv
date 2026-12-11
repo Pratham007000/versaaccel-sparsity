@@ -26,9 +26,16 @@ module tb_regroup;
   localparam int M = `RG_M;
   localparam int K = `RG_K;
   localparam int P = `RG_P;
-  // Tile shape (B15): +SHAPE=0 square, 1 wide (NR/2 x 2NC), 2 tall (2NR x NC/2).
+  // Tile shape (B15): +SHAPE=0 square, 1 wide (NR/2 x 2NC), 2 tall (2NR x NC/2),
+  // 3 auto (structure monitor, -DVERSAACCEL_MONITOR). With -DVERSAACCEL_GROUP,
+  // 1 / 2 are grouped skipping on A's rows / B's columns, square tile (idea 4).
   // Needs a build with -DVERSAACCEL_RESHAPE for shapes 1 and 2.
   logic [1:0] shape_sel = 2'd0;
+  // Idea 1 (-DVERSAACCEL_CLOAD): +CLOAD=1 sends both operands k-slice-compressed
+  // -- per 16 slices a bitmap word, then the nonzero slices' elements only.
+  bit cload = 1'b0;
+  longint load_cyc;               // cycles the operand load took (last run)
+  logic [1:0] eff_shape = 2'd0;   // shape actually run (differs from shape_sel only for 3 = auto)
   int TR, TC, N_TI, N_TJ;
 
   logic [BENES_CTRL_W-1:0] routing_ctrl = '0;
@@ -65,6 +72,9 @@ module tb_regroup;
     .model_type(model_type), .batch_size(batch_size), .op_type(op_type),
     .gemm_en(gemm_en), .dim_m(dim_m), .dim_k(dim_k), .dim_p(dim_p),
     .drain_wide(drain_wide), .skip_en(skip_en), .tile_shape(shape_sel), .routing_ctrl(routing_ctrl),
+`ifdef VERSAACCEL_CLOAD
+    .cload_en(cload),
+`endif
     .nm_pattern(nm_pattern), .layer_features(layer_features),
     .din_valid(din_valid), .din_data(din_data), .din_is_weight(din_is_weight),
     .din_ready(din_ready),
@@ -108,20 +118,80 @@ module tb_regroup;
     gemm_en = 1; start = 1;
     @(posedge clk);
     start = 0;
+    load_cyc = cycles;
     din_valid = 1; din_is_weight = 1;
-    for (int k = 0; k < K; k++)
-      for (int c = 0; c < P; c++) begin
-        din_data = B[k][c];
-        @(posedge clk);
-      end
-    din_is_weight = 0;
-    for (int r = 0; r < M; r++)
-      for (int k = 0; k < K; k++) begin
-        din_data = A[r][k];
-        @(posedge clk);
-      end
+    if (cload) begin
+      // B: per k, the column tiles' slices; A: per tile-row, the k slices.
+      int tj_n = (P + NC - 1) / NC, ti_n = (M + NR - 1) / NR;
+      for (int k = 0; k < K; k++)
+        for (int w = 0; w * 16 < tj_n; w++) begin
+          logic [15:0] word = '0;
+          for (int j = 0; j < 16 && w * 16 + j < tj_n; j++)
+            for (int c = (w * 16 + j) * NC; c < (w * 16 + j + 1) * NC && c < P; c++)
+              if (B[k][c] != 0) word[j] = 1'b1;
+          din_data = word;
+          @(posedge clk);
+          for (int j = 0; j < 16; j++)
+            if (word[j])
+              for (int c = (w * 16 + j) * NC; c < (w * 16 + j + 1) * NC && c < P; c++) begin
+                din_data = B[k][c];
+                @(posedge clk);
+              end
+        end
+      din_is_weight = 0;
+      for (int ti = 0; ti < ti_n; ti++)
+        for (int w = 0; w * 16 < K; w++) begin
+          logic [15:0] word = '0;
+          for (int j = 0; j < 16 && w * 16 + j < K; j++)
+            for (int r = ti * NR; r < (ti + 1) * NR && r < M; r++)
+              if (A[r][w * 16 + j] != 0) word[j] = 1'b1;
+          din_data = word;
+          @(posedge clk);
+          for (int j = 0; j < 16; j++)
+            if (word[j])
+              for (int r = ti * NR; r < (ti + 1) * NR && r < M; r++) begin
+                din_data = A[r][w * 16 + j];
+                @(posedge clk);
+              end
+        end
+    end else begin
+      for (int k = 0; k < K; k++)
+        for (int c = 0; c < P; c++) begin
+          din_data = B[k][c];
+          @(posedge clk);
+        end
+      din_is_weight = 0;
+      for (int r = 0; r < M; r++)
+        for (int k = 0; k < K; k++) begin
+          din_data = A[r][k];
+          @(posedge clk);
+        end
+    end
     din_valid = 0;
     cyc_load = cycles;
+    load_cyc = cycles - load_cyc;
+    eff_shape = shape_sel;
+`ifdef VERSAACCEL_GROUP
+    // GROUP builds read +SHAPE=1/2 as grouped skipping: the tile stays square.
+    eff_shape = 2'd0;
+`endif
+`ifdef VERSAACCEL_MONITOR
+    // +SHAPE=3: the structure monitor picks the shape after the load (idea 2).
+    // Wait for its decision, then map the drain for the shape it chose.
+    if (shape_sel == 2'd3) begin
+      @(posedge dut.mon_decide);
+      @(posedge clk); #1;
+      eff_shape = dut.shape_q;
+      $display("MONITOR %0d %0d", skipz, eff_shape);
+    end
+`endif
+    case (eff_shape)
+      2'd1:    begin TR = NR / 2; TC = 2 * NC; end
+      2'd2:    begin TR = 2 * NR; TC = NC / 2; end
+      default: begin TR = NR;     TC = NC;     end
+    endcase
+    N_TI = (M + TR - 1) / TR;
+    N_TJ = (P + TC - 1) / TC;
     per_tile    = NC;                       // physical columns drained per tile
     total_beats = N_TI * N_TJ * per_tile;
     beat = 0; guard = 0;
@@ -136,7 +206,7 @@ module tb_regroup;
         cc = beat % per_tile;
         for (rr = 0; rr < NR; rr++) begin
           int lr, lc;   // logical position of physical element (rr, cc)
-          case (shape_sel)
+          case (eff_shape)
             2'd1:    begin lr = rr % (NR/2);               lc = (rr / (NR/2)) * NC + cc; end
             2'd2:    begin lr = (cc / (NC/2)) * NR + rr;   lc = cc % (NC/2);             end
             default: begin lr = rr;                         lc = cc;                      end
@@ -175,6 +245,7 @@ module tb_regroup;
 
   longint c_off, c_on;
   string  fa, fb, fvcd;
+  int     vcdoff;
 
   initial begin
     if (!$value$plusargs("A=%s", fa) || !$value$plusargs("B=%s", fb)) begin
@@ -182,6 +253,9 @@ module tb_regroup;
       $finish;
     end
     if (!$value$plusargs("SHAPE=%d", shape_sel)) shape_sel = 2'd0;
+`ifdef VERSAACCEL_CLOAD
+    if (!$value$plusargs("CLOAD=%d", cload)) cload = 1'b0;
+`endif
     case (shape_sel)
       2'd1:    begin TR = NR / 2; TC = 2 * NC; end
       2'd2:    begin TR = 2 * NR; TC = NC / 2; end
@@ -203,10 +277,22 @@ module tb_regroup;
         C_gold[r][c] = acc[ACC_W-1:0];
       end
 
+    // Week 3 (C2): +VCDOFF=1 captures the skip-OFF run instead, so the same
+    // operands give two activity files with different cycle counts.
+    if (!$value$plusargs("VCDOFF=%d", vcdoff)) vcdoff = 0;
+    if (vcdoff && $value$plusargs("VCD=%s", fvcd)) begin
+      $dumpfile(fvcd);
+      $dumpvars(0, dut);
+`ifdef DUMP_ARRAYS
+      `include `DUMP_ARRAYS
+`endif
+    end
     run_gemm(1'b0, c_off);
+    if (vcdoff && fvcd.len() > 0) $dumpoff;
     check("skip off");
+    $display("LOAD %0d", load_cyc);
     // B1c: +VCD=<file> captures activity for the skip-on run only.
-    if ($value$plusargs("VCD=%s", fvcd)) begin
+    if (!vcdoff && $value$plusargs("VCD=%s", fvcd)) begin
       $dumpfile(fvcd);
       $dumpvars(0, dut);
 `ifdef DUMP_ARRAYS
@@ -215,7 +301,7 @@ module tb_regroup;
 `endif
     end
     run_gemm(1'b1, c_on);
-    if (fvcd.len() > 0) $dumpoff;
+    if (!vcdoff && fvcd.len() > 0) $dumpoff;
     check("skip on");
 
     // One machine-readable line for the driver; C follows for the

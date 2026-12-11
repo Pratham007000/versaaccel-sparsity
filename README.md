@@ -5,9 +5,7 @@ accelerators**, built on the VersaAccel reconfigurable PE array (16×16, 256 PEs
 
 Every number here is regenerated from code in this repository (see *Reproducing*); the full
 record of each one, with its source file and command, is
-**[`PROJECT_REPORT.md`](PROJECT_REPORT.md)**. New to the project? Start with
-**[`PROJECT_SUMMARY.md`](PROJECT_SUMMARY.md)** — one page, plain language — then
-**[`PROJECT_STORY.md`](PROJECT_STORY.md)** for the whole project in order.
+**[`PROJECT_REPORT.md`](PROJECT_REPORT.md)**.
 
 It asks when switching dataflow per layer is worth building, and finds that the answer is set
 less by *how many* zeros a workload has than by *where they are* relative to the array's tile
@@ -63,14 +61,15 @@ is an independent study of it and is not affiliated with its authors.
 | Cell area at 2.5 ns: VersaAccel / systolic / SIGMA; PE array + networks vs the whole systolic array | 1.867 / 0.945 / 1.551 mm²; 1.20× | §7.15 |
 | Compute-phase energy, dense / 90% pruned: VersaAccel / systolic / SIGMA | 4.20 / 1.89 / 12.78 pJ/MAC; 2.54 / 1.32 / 4.96 | §7.15 |
 | Area cost of fill amortisation / streaming / reshapeable array (square + tall; three shapes) | +4.5% / +2.6% / +20.6%; +43–57% | §7.15 |
-| Reshaping per area (square + tall, equal clock): pruned BERT / pruned ResNet | 1.16× / 0.93× — pays only for weight-pruned Transformers | §7.15 |
+| Reshaping per area (square + tall at 2.5 ns, Rev 22): pruned BERT / pruned ResNet | 1.24× / 0.99× (was 1.16× / 0.93×, §7.15) | §7.16 |
+| Clock gating (Genus), VersaAccel energy per MAC dense / 90% pruned; area | 3.12 / 1.35 pJ/MAC (−26% / −47%); +3.8% | §7.16 |
+| Six proposed mechanisms (Rev 22): compressed load; structure monitor; grouped skipping; skip-or-gate | load −15.6% / −9.8%, no area; exact shape choice, no area; 1.08–1.21× for +30% area; +2.6–5.2% energy (dropped) | §7.16 |
 
 ## Repository layout
 
 | Path | What it is |
 |:--|:--|
 | `PROJECT_REPORT.md` | The full technical record: every result, its source file, the command that produces it, and the claims it supports or withdraws |
-| `PROJECT_STORY.md` | The project in plain language, from the original paper to now |
 | `base_simulator/` | Cost model for the four VersaAccel dataflows (DMR, D-MR, DM-R, D-M-R), memory model, per-layer cost function, Table II validation |
 | `idea1_adaptaccel/` | Runtime adaptive scheduling: workload profilers (`profiler/`), sparsity predictor (`predictor/`), greedy / DP / oracle schedulers (`scheduler/`), real traces (`profiling_data/`) |
 | `idea2_veriflex/` | N:M sparsity as a 5th configuration, the INT8 configuration prediction engine, and **all RTL** (`rtl/`: VersaAccel, systolic and SIGMA baselines, testbenches, scripts) |
@@ -104,14 +103,18 @@ IVFLAGS=-DVERSAACCEL_AMORTISE idea2_veriflex/rtl/scripts/run_all_tb.sh    # same
 Compile-time variants, each off by default (the default build is the design §7.1–§7.12
 measure): `VERSAACCEL_RESHAPE` (square / wide / tall tile, §2.9), `VERSAACCEL_RESHAPE_TALL`
 (square / tall only, §7.15), `VERSAACCEL_AMORTISE` (one skew fill per GEMM, §7.13) and
-`VERSAACCEL_STREAM` (activations streamed during compute; needs AMORTISE, §7.13). Two
+`VERSAACCEL_STREAM` (activations streamed during compute; needs AMORTISE, §7.13). Rev 22 adds
+`VERSAACCEL_CLOAD` (k-slice-compressed operand load), `VERSAACCEL_MONITOR` (bitmap popcount picks
+the tile shape; with `RESHAPE_TALL`), `VERSAACCEL_GROUP` (two skip groups per tile edge),
+`VERSAACCEL_GATE` (zero-operand accumulator hold) and `VERSAACCEL_SCHED2` (two-cycle schedule
+prime), all §7.16. Two
 environment switches select model variants: `VERSAACCEL_COST_MODEL=mac|nnz|rtl` (§3.0; `mac`
 is the default) and `VERSAACCEL_SWITCH_COST=estimate|rtl` (§4.3).
 
 Synthesis (needs Genus; set `PDK_DIR` to the folder holding `gsclib045_all_v4.8`):
 
 ```bash
-cd syn/genus && PDK_DIR=/path/to/libs bash run_college.sh
+cd syn/genus && PDK_DIR=/path/to/libs bash run_genus.sh
 ```
 
 ## Real vs synthetic data

@@ -48,6 +48,65 @@ package versaaccel_pkg;
 `else
   parameter bit AMORTISE     = 1'b0;
 `endif
+  // ---------- Structure monitor (Rev 22, idea 2) ----------
+  // VERSAACCEL_MONITOR (needs a reshape build): tile_shape = 3 means "auto".
+  // After the operand load, the controller walks every tile once per candidate
+  // shape (square, tall), popcounts each tile's skip mask from the bitmaps the
+  // load has just built, and runs the GEMM in the shape with fewer estimated
+  // cycles -- exact, per GEMM, no predictor. Not with STREAM (no load phase).
+`ifdef VERSAACCEL_MONITOR
+  parameter bit MONITOR      = 1'b1;
+`else
+  parameter bit MONITOR      = 1'b0;
+`endif
+  // VERSAACCEL_SCHED2 (reshape builds): the monitor's two-cycle schedule prime
+  // without the monitor -- one cycle per tile, takes shape -> mask -> encoder
+  // out of one cycle. Always on with MONITOR.
+`ifdef VERSAACCEL_SCHED2
+  parameter bit SCHED2_ON    = 1'b1;
+`else
+  parameter bit SCHED2_ON    = 1'b0;
+`endif
+  // ---------- Zero gating (Rev 22, idea 6) ----------
+  // VERSAACCEL_GATE: a zero that cannot be skipped (its k-slice is not all-zero)
+  // still costs multiplier and accumulator switching. With GATE, a PE whose
+  // operand is zero forces its multiplier inputs to zero (operand isolation) and
+  // holds its accumulator (enable gating) -- "skip what you can, gate what you
+  // can't". Results are identical: the product it suppresses is zero.
+`ifdef VERSAACCEL_GATE
+  parameter bit GATE         = 1'b1;
+`else
+  parameter bit GATE         = 1'b0;
+`endif
+  // ---------- Grouped skipping (Rev 22, idea 4) ----------
+  // VERSAACCEL_GROUP: a k-step is skippable only when it is zero across a whole
+  // tile edge (16 rows of A, 16 columns of B). With GROUP, the edge is split in
+  // two groups of 8 that follow their own k-schedules, so a step needs to be
+  // zero across only 8 rows (or columns) to be skipped by that group; the tile
+  // ends when the slower group does. The array is cut at a midline -- the
+  // reshape cut, with the second operand feed -- but the output tile stays
+  // NR x NC. Selected per GEMM by tile_shape: 1 = group A's rows (activation
+  // zeros), 2 = group B's columns (pruned weights), 0 = off. Skipping only;
+  // not with RESHAPE or STREAM (ignored there). With AMORTISE the two groups
+  // start every tile together (lockstep) and the fill is paid once per GEMM.
+`ifdef VERSAACCEL_GROUP
+  parameter bit GROUP        = 1'b1;
+`else
+  parameter bit GROUP        = 1'b0;
+`endif
+  // ---------- Compressed operand load (Rev 22, idea 1) ----------
+  // VERSAACCEL_CLOAD: the array skips a k-step when its k-slice -- 16 rows of A
+  // or 16 columns of B -- is all zero, yet the load still transfers every one of
+  // those zeros. With CLOAD (and the cload_en pin high for a GEMM) operands
+  // arrive in a format whose unit is that same k-slice: per 16 slices one
+  // bitmap word, then the 16 elements of each nonzero slice only. An all-zero
+  // slice is never transferred and never read (skipping is forced on, so its
+  // step is never scheduled). Not with GROUP or STREAM.
+`ifdef VERSAACCEL_CLOAD
+  parameter bit CLOAD        = 1'b1;
+`else
+  parameter bit CLOAD        = 1'b0;
+`endif
 `ifdef VERSAACCEL_STREAM
   parameter bit STREAM       = 1'b1;
 `else

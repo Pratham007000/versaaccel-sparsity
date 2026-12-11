@@ -79,14 +79,31 @@ module systolic_top
 
       for (c = 0; c < COLS; c++) begin : gen_col
         // Each PE: multiply input activation × stored weight, accumulate
+`ifdef SYSTOLIC_ZGATE
+        // One product per PE. Batch 12 wrote a*w in two branches and Genus
+        // built two multipliers per PE (+46% cell area); naming it once fixes that.
+        wire signed [ACC_W-1:0] prod = a_fwd[r][c] * weight_reg[r][c];
+        wire                    nz   = (a_fwd[r][c] != 0) && (weight_reg[r][c] != 0);
+`endif
         always_ff @(posedge clk or negedge rst_n) begin
           if (!rst_n) begin
             accum[r][c] <= '0;
           end else if (state == S_COMPUTE) begin
+`ifdef SYSTOLIC_ZGATE
+            // Week 3 (B3): zero-value gating, as in S2TA's baseline. A zero
+            // operand makes the product zero, so the accumulator holds (an
+            // enable Genus turns into a clock gate) instead of adding 0.
+            // (a zero operand makes prod 0, so step 0 needs no gate)
+            if (step_cnt == 0)
+              accum[r][c] <= prod;
+            else if (nz)
+              accum[r][c] <= accum[r][c] + prod;
+`else
             if (step_cnt == 0)
               accum[r][c] <= a_fwd[r][c] * weight_reg[r][c];
             else
               accum[r][c] <= accum[r][c] + a_fwd[r][c] * weight_reg[r][c];
+`endif
           end
         end
 

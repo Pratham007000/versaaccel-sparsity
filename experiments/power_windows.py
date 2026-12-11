@@ -23,12 +23,17 @@ syn/genus/activity/power_windows.csv.
 Usage: python experiments/power_windows.py     (after make_activity.py; ~10 s)
 """
 import csv, os, re
+import numpy as np
+GEOMS = {"g1": (32, 8, 64), "g2": (16, 16, 32), "g3": (8, 32, 16)}   # make_activity.py --batch12/13
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACT = os.path.join(ROOT, "syn", "genus", "activity")
 
 # MACs in each design's test (make_activity.py): the GEMM / steps it simulates.
 MACS = {"versaaccel": 32 * 8 * 64,     # 32x8x64 GEMM through the 16x16 array
+        "versaaccel_gate": 32 * 8 * 64,  # the same GEMM, VERSAACCEL_GATE build
+        "versaaccel_amortise": 32 * 8 * 64,  # the same GEMM, AMORTISE build (batch 9)
+        "versaaccel_best": 32 * 8 * 64,      # the same GEMM, combined build (batches 9, 10)
         "systolic":   16 * 16 * 64,    # 256 PEs x 64 compute steps
         "sigma":      16 * 32}         # 16 dot-product units x K = 32
 
@@ -68,7 +73,10 @@ def window(path):
                 if val[i] == "1" and line[0] == "0":
                     last[i] = t
                 val[i] = line[0]
-    return last[di], last[do]
+    # batch 12: on some geometries the dump stops (at $dumpoff) before dout_valid's
+    # last fall is recorded; the dump's last timestamp is then the window end
+    # (within one cycle of it)
+    return last[di], (last[do] if last[do] is not None else t)
 
 
 def trim(src, dst, t0, t1):
@@ -108,18 +116,42 @@ def trim(src, dst, t0, t1):
 
 def main():
     rows = []
-    for design in ("versaaccel", "systolic", "sigma"):
-        for sp in ("dense", "pruned90"):
+    for design in ("versaaccel", "versaaccel_gate", "versaaccel_amortise", "versaaccel_best",
+                   "systolic", "sigma"):
+        # "_fixed": make_activity.py --batch10, the combined build with the shape
+        # the monitor picked forced (no monitor walk)
+        for sp in ("dense", "pruned90", "dense_fixed", "pruned90_fixed"):
             src = os.path.join(ACT, f"{design}_{sp}.vcd")
+            if (design not in ("versaaccel", "systolic", "sigma") or "_fixed" in sp) \
+                    and not os.path.exists(src):
+                continue                    # make_activity.py --gate / --batch9 not run
             t0, t1 = window(src)
             dst = os.path.join(ACT, f"{design}_{sp}_compute.vcd")
             trim(src, dst, t0, t1)
             ns = (t1 - t0) / 1000.0                       # VCD timescale is 1 ps
             rows.append(dict(design=design, sparsity=sp, start_ps=t0, end_ps=t1,
                              window_ns=ns, cycles=round(ns / 10), macs=MACS[design]))
-            print(f"  {design:10s} {sp:8s}  window {t0/1000:9.1f} .. {t1/1000:9.1f} ns"
+            print(f"  {design:15s} {sp:14s}  window {t0/1000:9.1f} .. {t1/1000:9.1f} ns"
                   f"  = {ns:7.1f} ns ({ns/10:5.0f} cycles at 100 MHz)  MACs {MACS[design]:6d}"
                   f"  -> {os.path.basename(dst)} {os.path.getsize(dst)/1e6:.1f} MB")
+    # Batch 12 (make_activity.py --batch12): every window listed in <design>.windows
+    for wf in sorted(f for f in os.listdir(ACT) if f.endswith(".windows")):
+        design = wf[:-len(".windows")]
+        for sp in open(os.path.join(ACT, wf)).read().split():
+            src = os.path.join(ACT, f"{design}_{sp}.vcd")
+            if not os.path.exists(src):
+                continue
+            g = re.search(r"_(g\d)_", sp)
+            macs = (MACS["systolic"] if design.startswith("systolic")
+                    else int(np.prod(GEOMS[g.group(1)])))
+            t0, t1 = window(src)
+            dst = os.path.join(ACT, f"{design}_{sp}_compute.vcd")
+            trim(src, dst, t0, t1)
+            ns = (t1 - t0) / 1000.0
+            rows.append(dict(design=design, sparsity=sp, start_ps=t0, end_ps=t1,
+                             window_ns=ns, cycles=round(ns / 10), macs=macs))
+            print(f"  {design:28s} {sp:22s} {ns/10:5.0f} cycles  MACs {macs:6d}"
+                  f"  -> {os.path.getsize(dst)/1e6:.1f} MB")
     with open(os.path.join(ACT, "power_windows.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()

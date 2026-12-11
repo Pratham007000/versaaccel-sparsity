@@ -47,8 +47,21 @@ module versaaccel_top
 
   // Tile shape for this GEMM (B15): tile_shape_t, captured on `start`. Only
   // meaningful when versaaccel_pkg::RESHAPE is set; otherwise ignored and the
-  // tile is the square NR x NC array. See "Reshapeable tile" below.
+  // tile is the square NR x NC array. See "Reshapeable tile" below. With
+  // versaaccel_pkg::GROUP it selects grouped skipping instead (idea 4):
+  // 1 = A's rows in two groups, 2 = B's columns in two groups.
   input  logic [1:0]  tile_shape,
+`ifdef VERSAACCEL_CLOAD
+  // Idea 1: this GEMM's operands arrive in the k-slice-compressed format (see
+  // "Compressed operand load"). Defaults low, so benches that do not drive it
+  // load uncompressed exactly as before. (Genus rejects a port default value,
+  // VLOGPT-1, so synthesis sees a plain input; tie it at the integration level.)
+`ifdef SYNTHESIS
+  input  logic        cload_en,
+`else
+  input  logic        cload_en = 1'b0,
+`endif
+`endif
 
   // Layer configuration, captured into registers on `start`. All three used
   // to be tied off inside this module: dist_ctrl was '0 in every
@@ -123,6 +136,7 @@ module versaaccel_top
   logic signed [DATA_W-1:0] pe_b_in [NC];
   logic signed [DATA_W-1:0] pe_a_inj [NR];   // B15: right-half A feed (TALL)
   logic signed [DATA_W-1:0] pe_b_inj [NC];   // B15: bottom-half B feed (WIDE)
+  logic z_a_q [NR], z_ai_q [NR], z_b_q [NC], z_bi_q [NC];   // GATE zero flags
   logic signed [ACC_W-1:0]  pe_out [NR][NC];
 
   // Reduction network
@@ -143,7 +157,8 @@ module versaaccel_top
     ST_GEMM_COMPUTE,   // one output tile: skewed feed, K+NR+NC-2 cycles
     ST_GEMM_CAP,       // copy the tile accumulators into the shadow buffer
     ST_GEMM_FLUSH,     // last tile captured; wait for the drain to finish
-    ST_GEMM_PIPE       // B10: every tile, back to back, through one pipeline
+    ST_GEMM_PIPE,      // B10: every tile, back to back, through one pipeline
+    ST_GEMM_MON        // idea 2: pick the tile shape from the bitmaps
   } ctrl_state_t;
 
   ctrl_state_t ctrl_state, ctrl_next;
@@ -250,17 +265,29 @@ module versaaccel_top
   // Bitmap granularity, used below: GR rows of A / GC columns of B per bit.
   // TALL_ONLY: A's tile edge is NR (square) or 2NR (tall), so its granule
   // stays a whole NR rows; only B needs half-edge granules.
-  localparam int GR     = (RESHAPE && !TALL_ONLY) ? NR / 2 : NR;
-  localparam int GC     = RESHAPE ? NC / 2 : NC;
-  localparam int GMAX   = !RESHAPE ? 1 : TALL_ONLY ? 2 : 4;  // granules per tile edge
+  // GROUP (idea 4): half-edge granules on both operands, one per group.
+  localparam bit GRP    = GROUP && !RESHAPE && !(AMORTISE && STREAM);
+  localparam int GR     = ((RESHAPE && !TALL_ONLY) || GRP) ? NR / 2 : NR;
+  localparam int GC     = (RESHAPE || GRP) ? NC / 2 : NC;
+  localparam int GMAX   = GRP ? 2 : !RESHAPE ? 1 : TALL_ONLY ? 2 : 4;  // granules per tile edge
 
   tile_shape_t shape_q, shape;
+  logic [1:0]  grp_q;              // idea 4: 1 = group A's rows, 2 = B's columns
+  logic        cl_q;               // idea 1: this GEMM loads compressed
+  logic        grp_r, grp_c;       // ... and in effect (skipping active)
+  logic        mon_we;             // the structure monitor sets the shape (idea 2)
+  tile_shape_t mon_d;
   int          tile_r, tile_c;     // logical tile: rows of C x cols of C
   int          span_r, span_c;     // physical propagation distance of b / a
+  // span - 1 as a narrow constant per shape (Rev 23 batch 15). Every span is a power of
+  // two, so (x mod span) == (x & mask); a modulo by the 32-bit runtime span left a divider on the
+  // per-PE clear wavefront and the feed addressing of every reshaping build.
+  logic [5:0]  mask_r, mask_c;
   int          gi_n, gj_n;         // bitmap granules per tile (rows / cols)
 
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n)                                  shape_q <= SHAPE_SQUARE;
+    else if (mon_we)                             shape_q <= mon_d;
     else if (ctrl_state == ST_IDLE && start)
       shape_q <= tile_shape_t'((RESHAPE && gemm_en && tile_shape != 2'd3)
                                ? tile_shape : 2'd0);
@@ -272,16 +299,38 @@ module versaaccel_top
 
   // Cut the array at its midlines for the reshaped tiles. Constant 0 when
   // RESHAPE is 0, so the pe_array muxes fold away.
-  logic split_a, split_b;
-  assign split_a = (shape == SHAPE_TALL);
-  assign split_b = (shape == SHAPE_WIDE);
+  // One copy per row (split_a) and per column (split_b): a single register
+  // drove all NR (NC) 17-bit cut muxes, and Genus batch 9 put that fanout tree
+  // at ~360 ps in front of the column-NC/2 multipliers (-177 ps on the combined
+  // build). syn_genus.tcl preserves the copies so they are not merged back.
+  logic [NR-1:0] split_a;
+  logic [NC-1:0] split_b;
+  // Grouped skipping cuts at the same midlines: rows grouped -> each half of
+  // A's rows needs its own B (split_b); columns grouped -> its own A (split_a).
+  // Registered: shape, grp_q, skip_q and the configuration are fixed for a
+  // GEMM, and an operand reaches the array FEED_LAT cycles after the state
+  // that issues it, so a one-cycle-late cut is always in place in time. Rev 22
+  // batch 6 decoded it combinationally and put skip_q -> grp_r -> the cut mux
+  // on the MAC path (-20 ps at 2.5 ns).
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin split_a <= '0; split_b <= '0; end
+    else begin
+      split_a <= {NR{(shape == SHAPE_TALL) || grp_c}};
+      split_b <= {NC{(shape == SHAPE_WIDE) || grp_r}};
+    end
 
   always_comb begin
     case (shape)
-      SHAPE_WIDE: begin tile_r = NR / 2; tile_c = 2 * NC; span_r = NR / 2; span_c = NC;     end
-      SHAPE_TALL: begin tile_r = 2 * NR; tile_c = NC / 2; span_r = NR;     span_c = NC / 2; end
-      default:    begin tile_r = NR;     tile_c = NC;     span_r = NR;     span_c = NC;     end
+      SHAPE_WIDE: begin tile_r = NR / 2; tile_c = 2 * NC; span_r = NR / 2; span_c = NC;
+                        mask_r = NR / 2 - 1; mask_c = NC - 1;     end
+      SHAPE_TALL: begin tile_r = 2 * NR; tile_c = NC / 2; span_r = NR;     span_c = NC / 2;
+                        mask_r = NR - 1;     mask_c = NC / 2 - 1; end
+      default:    begin tile_r = NR;     tile_c = NC;     span_r = NR;     span_c = NC;
+                        mask_r = NR - 1;     mask_c = NC - 1;     end
     endcase
+    // Grouped: the logical tile stays NR x NC; each group is a physical half.
+    if (grp_r) begin span_r = NR / 2; mask_r = NR / 2 - 1; end
+    if (grp_c) begin span_c = NC / 2; mask_c = NC / 2 - 1; end
     gi_n = tile_r / GR;
     gj_n = tile_c / GC;
   end
@@ -359,6 +408,15 @@ module versaaccel_top
   logic            kvalid [KHIST];
   logic [LG_K-1:0] k_cur;
   logic            k_cur_v;
+  // Grouped skipping (idea 4): the second group's schedule. Group 0 is the
+  // top / left half and uses the schedule above; group 1 the bottom / right.
+  logic            mask1 [MAX_K], mask1_q [MAX_K];
+  logic            fst1_v, nxt1_v;
+  logic [LG_K-1:0] fst1_k, nxt1_k;
+  logic [LG_K-1:0] khist1  [KHIST];
+  logic            kvalid1 [KHIST];
+  logic [LG_K-1:0] k_cur1;
+  logic            k_cur1_v;
   logic [15:0]     tail_cnt;
   logic            skip_active;
 
@@ -409,6 +467,11 @@ module versaaccel_top
   logic            wcap   [WAVE];                 // ... and hands off a finished tile
   logic            wbank  [WAVE];                 // ... into this bank
   logic            g_started, g_tail, g_done;     // generator state
+  // Grouped (idea 4) with AMORTISE: group 1's entry, and per group "has issued
+  // its last step of this tile". The groups start every tile together and the
+  // tile is over when both have finished (lockstep: the max of the two).
+  logic            p1_v, ge0, ge1, e0, e1;
+  logic [LG_K-1:0] p1_k, lst1_k, lst1_kq;
   logic            cbank, cap_any, dbank;
   logic            bank_busy [2];                 // capturing, full, or draining
   logic            bank_full [2];                 // wavefront complete, drainable
@@ -451,6 +514,115 @@ module versaaccel_top
   // edge, with the same address and data; every read is unchanged. None of
   // the five is reset, as before -- they model SRAM, and tb_versaaccel_golden
   // relies on unwritten ibuf entries never reaching the array.
+  // ==========================================================================
+  // Compressed operand load (idea 1, VERSAACCEL_CLOAD)
+  // ==========================================================================
+  // The skip unit is a k-slice: B[k][16 columns of a tile] or A[16 rows of a
+  // tile][k]. With cload_en the host sends each operand as a sequence of
+  // "outer" groups -- B: one per k, A: one per tile-row -- each holding that
+  // group's slices in order (B: column tiles, A: k), sixteen at a time:
+  //
+  //     bitmap word w   bit j = slice 16w+j is nonzero
+  //     then, for each set bit in order, the slice's elements
+  //       B: columns tj*16 .. +15 (fewer at the right edge)
+  //       A: rows    ti*16 .. +15 (fewer at the bottom edge)
+  //
+  // An all-zero word is the whole cost of sixteen zero slices. The loader keeps
+  // the held word and takes its lowest set bit as the slice being received, so
+  // a zero slice costs no cycle at all. Write addresses are the ones the
+  // uncompressed load would have used (B k*P + c, A r*K + k), from adders
+  // only; the nonzero bitmaps (u_a_nz, u_b_nz) are set from the data exactly
+  // as before. Slices never sent leave their buffer entries unwritten, which
+  // is safe because their steps are never scheduled (skip_active above).
+  localparam bit CL = CLOAD && !GRP && !STRM;   // reshape builds too (granule per element)
+  localparam int CLA = $clog2(IBUF_DEPTH);
+  localparam int CLW = $clog2(WBUF_DEPTH);
+  logic [15:0] cl_o    [2];        // outer group: [0] B's k, [1] A's tile-row
+  logic [7:0]  cl_w    [2];        // bitmap word within the outer group
+  logic [15:0] cl_cw   [2];        // slices of the held word not yet received
+  logic        cl_cv   [2];        // a word is held
+  logic [4:0]  cl_e    [2];        // element within the slice
+  logic [15:0] cl_base [2];        // B: k*P   A: tile-row*16*K
+  logic [15:0] cl_erow;            // A: element*K
+  logic        cl_x;               // this cycle's operand: 0 = B, 1 = A
+  logic        cl_on, cl_word, cl_data, cl_slice_end, cl_adv, cl_outer_end, cl_a_done;
+  logic [15:0] cl_nin, cl_nout, cl_wpo, cl_w16, cl_vmask, cl_m, cl_rest, cl_s, cl_r0, cl_ne;
+  logic [15:0] cl_gcol, cl_grow;   // B column / A row of the element on din
+  logic [3:0]  cl_p;
+  logic [CLW-1:0] cl_b_addr;
+  logic [CLA-1:0] cl_a_addr;
+
+  always_comb begin
+    cl_x    = !din_is_weight;
+    cl_nin  = cl_x ? dk : 16'((dp + 16'(NC - 1)) / 16'(NC));     // slices per group
+    cl_nout = cl_x ? 16'((dm + 16'(NR - 1)) / 16'(NR)) : dk;     // groups
+    cl_wpo  = (cl_nin + 16'd15) >> 4;                          // words per group
+    cl_w16  = {4'd0, cl_w[cl_x], 4'd0};
+    cl_vmask = (cl_nin >= cl_w16 + 16'd16) ? 16'hFFFF
+             : ((16'd1 << (cl_nin - cl_w16)) - 16'd1);
+    cl_m    = din_data & cl_vmask;
+    cl_p    = '0;                                              // lowest set bit
+    for (int j = 15; j >= 0; j--) if (cl_cw[cl_x][j]) cl_p = 4'(j);
+    cl_s    = cl_w16 + 16'(cl_p);                              // slice index
+    cl_r0   = cl_x ? {cl_o[1][11:0], 4'd0} : {cl_s[11:0], 4'd0};  // first row / column
+    cl_ne   = cl_x ? (((dm - cl_r0) >= 16'd16) ? 16'd16 : dm - cl_r0)
+                   : (((dp - cl_r0) >= 16'd16) ? 16'd16 : dp - cl_r0);
+    cl_on   = CL && cl_q && (ctrl_state == ST_GEMM_LOAD) && din_valid;
+    cl_word = cl_on && !cl_cv[cl_x];
+    cl_data = cl_on &&  cl_cv[cl_x];
+    cl_slice_end = cl_data && (16'(cl_e[cl_x]) + 16'd1 >= cl_ne);
+    cl_rest = cl_cw[cl_x] & ~(16'd1 << cl_p);
+    cl_adv  = (cl_word && (cl_m == '0)) || (cl_slice_end && (cl_rest == '0));
+    cl_outer_end = cl_adv && (16'(cl_w[cl_x]) + 16'd1 >= cl_wpo);
+    cl_a_done    = cl_x && cl_outer_end && (cl_o[1] + 16'd1 >= cl_nout);
+    cl_b_addr = CLW'(cl_base[0] + cl_r0 + 16'(cl_e[0]));
+    // Bitmap granule of this element: the format's slices are 16 wide, but a
+    // reshape build's granules are half that (GC = NC/2; GR = NR/2 with WIDE),
+    // so the bit comes from the element's own column (B) / row (A), exactly as
+    // in the uncompressed load. With 16-wide granules this is the slice index.
+    cl_gcol   = cl_r0 + 16'(cl_e[0]);
+    cl_grow   = cl_r0 + 16'(cl_e[1]);
+    cl_a_addr = CLA'(cl_base[1] + cl_erow + cl_s);
+  end
+
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      for (int x = 0; x < 2; x++) begin
+        cl_o[x] <= '0; cl_w[x] <= '0; cl_cw[x] <= '0; cl_cv[x] <= 1'b0;
+        cl_e[x] <= '0; cl_base[x] <= '0;
+      end
+      cl_erow <= '0;
+    end else if (CL && ctrl_state == ST_IDLE && start) begin
+      for (int x = 0; x < 2; x++) begin
+        cl_o[x] <= '0; cl_w[x] <= '0; cl_cw[x] <= '0; cl_cv[x] <= 1'b0;
+        cl_e[x] <= '0; cl_base[x] <= '0;
+      end
+      cl_erow <= '0;
+    end else if (cl_on) begin
+      if (cl_word) begin
+        if (cl_m != '0) begin cl_cw[cl_x] <= cl_m; cl_cv[cl_x] <= 1'b1; end
+      end else if (cl_slice_end) begin
+        cl_cw[cl_x] <= cl_rest;
+        cl_e[cl_x]  <= '0;
+        if (cl_x) cl_erow <= '0;
+        if (cl_rest == '0) cl_cv[cl_x] <= 1'b0;
+      end else begin
+        cl_e[cl_x] <= cl_e[cl_x] + 1'b1;
+        if (cl_x) cl_erow <= cl_erow + dk;
+      end
+      if (cl_adv) begin
+        if (cl_outer_end) begin
+          cl_w[cl_x]    <= '0;
+          cl_o[cl_x]    <= cl_o[cl_x] + 1'b1;
+          cl_base[cl_x] <= cl_base[cl_x] + (cl_x ? {dk[11:0], 4'd0} : dp);
+        end else
+          cl_w[cl_x] <= cl_w[cl_x] + 1'b1;
+      end
+    end
+
+  logic [$clog2(WBUF_DEPTH)-1:0] wbuf_waddr;
+  assign wbuf_waddr = (CL && cl_q) ? cl_b_addr : wbuf_wr_ptr;
+
   logic wbuf_we, ibuf_we, bnz_set, anz_set, nz_clear, tbuf_cap;
 
   always_comb begin
@@ -466,29 +638,46 @@ module versaaccel_top
              && (din_data != '0);
     anz_set  = (((ctrl_state == ST_GEMM_LOAD) && din_valid) || ld_acc) && !din_is_weight
              && (din_data != '0);
+    // Compressed load (idea 1): data cycles only, never the bitmap words.
+    if (CL && cl_q) begin
+      wbuf_we = cl_data && !cl_x;
+      ibuf_we = cl_data &&  cl_x;
+      bnz_set = cl_data && !cl_x && (din_data != '0);
+      anz_set = cl_data &&  cl_x && (din_data != '0);
+    end
     // ST_IDLE: "if (start) ... if (gemm_en)" -- start of a new GEMM
     nz_clear = (ctrl_state == ST_IDLE) && start && gemm_en;
     // ST_GEMM_CAP: "if (drain_free)"
     tbuf_cap = (ctrl_state == ST_GEMM_CAP) && drain_free;
   end
 
-  operand_buffer #(.DEPTH(WBUF_DEPTH), .WIDTH(DATA_W)) u_wbuf (
-    .clk(clk), .we(wbuf_we), .waddr(wbuf_wr_ptr), .wdata(din_data), .q(wbuf));
+  // Compressed load + reshape: a tall tile spans two of the format's 16-row A
+  // slices (a wide one two 16-column B slices), so it can schedule a step whose
+  // slice was sent for one half and not the other, and read the unsent half.
+  // Clearing the buffers as the GEMM starts makes an unsent slice read as the
+  // zeros it is. Not built otherwise: a square tile is one slice per edge.
+  localparam bit CLR_BUF = CL && RESHAPE;
+  operand_buffer #(.DEPTH(WBUF_DEPTH), .WIDTH(DATA_W), .CLR(CLR_BUF)) u_wbuf (
+    .clk(clk), .clear(CLR_BUF && nz_clear), .we(wbuf_we), .waddr(wbuf_waddr),
+    .wdata(din_data), .q(wbuf));
 
-  operand_buffer #(.DEPTH(IBUF_DEPTH), .WIDTH(DATA_W)) u_ibuf (
-    .clk(clk), .we(ibuf_we), .waddr(ibuf_waddr), .wdata(din_data), .q(ibuf));
+  operand_buffer #(.DEPTH(IBUF_DEPTH), .WIDTH(DATA_W), .CLR(CLR_BUF)) u_ibuf (
+    .clk(clk), .clear(CLR_BUF && nz_clear), .we(ibuf_we), .waddr(ibuf_waddr),
+    .wdata(din_data), .q(ibuf));
 
   // B arrives k-major, element (b_k, b_c): row = k, column = the col-tile of b_c
   nz_bitmap #(.ROWS(MAX_K), .COLS(MAX_TJ)) u_b_nz (
     .clk(clk), .clear(nz_clear), .clear_row(1'b0), .set(bnz_set),
-    .row(b_k[LG_K-1:0]), .col(b_c[LG_NC+LG_TJ-1:LG_NC]), .q(b_nz));
+    .row((CL && cl_q) ? cl_o[0][LG_K-1:0] : b_k[LG_K-1:0]),
+    .col((CL && cl_q) ? cl_gcol[LG_NC+LG_TJ-1:LG_NC] : b_c[LG_NC+LG_TJ-1:LG_NC]), .q(b_nz));
 
   // A arrives row-major, element (a_r, a_k): row = the row-tile of a_r, column = k
   // With STREAM the granule rows are a ring too, and each is cleared as its
   // first element arrives (a_row_start), since it last held tile-row x-2.
   nz_bitmap #(.ROWS(MAX_TI), .COLS(MAX_K)) u_a_nz (
     .clk(clk), .clear(nz_clear), .clear_row(a_row_start), .set(anz_set),
-    .row(anz_row), .col(a_k[LG_K-1:0]), .q(a_nz));
+    .row((CL && cl_q) ? cl_grow[LG_NR+LG_TI-1:LG_NR] : anz_row),
+    .col((CL && cl_q) ? cl_s[LG_K-1:0]     : a_k[LG_K-1:0]), .q(a_nz));
 
   // Bank 0 is the original shadow buffer: captured whole by ST_GEMM_CAP, or
   // element by element on the B10 wavefront. Bank 1 exists only with
@@ -506,7 +695,11 @@ module versaaccel_top
 
   // CFG_DMR is the dense systolic configuration: it always runs the full K
   // schedule, so that the dense baseline stays a dense baseline.
-  assign skip_active = gemm_mode && skip_q && (selected_config != CFG_DMR);
+  // A compressed load (idea 1) never wrote its all-zero slices, so their steps
+  // must not be scheduled: skipping is forced on, in every configuration.
+  assign skip_active = gemm_mode && ((skip_q && (selected_config != CFG_DMR)) || cl_q);
+  assign grp_r = GRP && skip_active && (grp_q == 2'd1);
+  assign grp_c = GRP && skip_active && (grp_q == 2'd2);
 
   // B12 loader: where the next A element goes, and whether it may go yet.
   // Divisions are by per-shape constants, so they are shifts.
@@ -530,7 +723,7 @@ module versaaccel_top
     ld_k_n      = dk[$clog2(IBUF_DEPTH)-1:0];
     ld_a_n      = a_k[$clog2(IBUF_DEPTH)-1:0];
     ld_prod     = ld_slot_n * ld_k_n;
-    ibuf_waddr  = STRM ? ld_prod + ld_a_n : ibuf_wr_ptr;
+    ibuf_waddr  = STRM ? ld_prod + ld_a_n : (CL && cl_q) ? cl_a_addr : ibuf_wr_ptr;
     case (shape)
       SHAPE_WIDE: anz_row = STRM ? LG_TI'((int'(a_r) / GR) % (2 * ((NR / 2) / GR)))
                                  : a_r[LG_NR+LG_TI-1:LG_NR];
@@ -580,7 +773,13 @@ module versaaccel_top
           b_any[k] = b_any[k] | b_nz[k][gb0 + g];
       end
       // Pipelined dense GEMMs use the same encoder with every step live.
-      mask[k] = (k < int'(dk)) && ((pipe && !skip_active) || (a_any[k] && b_any[k]));
+      // Grouped (idea 4): group 0 sees only its own granule of the grouped
+      // edge, group 1 the other; the other edge is the whole tile for both.
+      mask[k]  = (k < int'(dk)) && ((pipe && !skip_active) ||
+                 ((grp_r ? a_nz[ga0][k] : a_any[k]) && (grp_c ? b_nz[k][gb0] : b_any[k])));
+      mask1[k] = (grp_r || grp_c) && (k < int'(dk))
+               && (grp_r ? ((ga0 + 1 < MAX_TI) && a_nz[(ga0 + 1) % MAX_TI][k]) : a_any[k])
+               && (grp_c ? ((gb0 + 1 < MAX_TJ) && b_nz[k][(gb0 + 1) % MAX_TJ]) : b_any[k]);
     end
 
   // The mask is a function of the tile only, and every step after a tile's
@@ -589,9 +788,91 @@ module versaaccel_top
   // path (bitmap row mux -> mask -> 256-wide compare-and-encode -> schedule
   // register); only a tile's first step still sees the live mask.
   logic mask_q [MAX_K];
+  // Monitor builds (idea 2): a tile's schedule is primed in two cycles -- the
+  // first registers its mask, the second takes the first live step from the
+  // REGISTERED mask (the next-step encoder, told to start from step 0). That
+  // takes shape -> bitmap granule select -> mask -> 256-wide encoder out of
+  // one cycle (Genus batch 6: -248 ps at 2.5 ns). One cycle per tile, in these
+  // builds only; the monitor's estimate counts it for both shapes.
+  // VERSAACCEL_SCHED2 turns it on in a reshape build without the monitor.
+  localparam bit SCHED2 = (MONITOR || SCHED2_ON) && RESHAPE && !(AMORTISE && STREAM);
+  logic sch_w, sched_from0;
+  assign sched_from0 = SCHED2 && (ctrl_state == ST_GEMM_SCHED) && sch_w;
+
+  // ==========================================================================
+  // Structure monitor (idea 2, VERSAACCEL_MONITOR)
+  // ==========================================================================
+  // Two passes over the tiles after the load -- pass 0 square, pass 1 tall.
+  // A tile entered in cycle c has its mask in mask_q in c+1, its popcount in
+  // mon_pc in c+2, where its estimated cycles are added to that pass's total:
+  //   skipping: live steps + span_r + span_c   (the RTL's skip-mode tile cost)
+  //   dense:    K + span_r + span_c - 1
+  // The decision waits for the pipeline to empty. Cost: the two tile counts plus
+  // a few cycles, once per GEMM.
+  localparam bit MON = MONITOR && RESHAPE && !(AMORTISE && STREAM);
+  logic            auto_q;          // this GEMM asked for tile_shape = auto
+  logic            mon_pass, mon_iter_done;
+  logic            mon_va, mon_vb, mon_pa, mon_pb;
+  logic [$clog2(MAX_K+1)-1:0] mon_pc;
+  logic [31:0]     mon_est [2];
+  logic            mon_enter, mon_switch, mon_decide;
+
+  function automatic logic [$clog2(MAX_K+1)-1:0] popcount_mask();
+    logic [$clog2(MAX_K+1)-1:0] n;
+    n = '0;
+    for (int k = 0; k < MAX_K; k++) n = n + mask_q[k];
+    return n;
+  endfunction
+
+  always_comb begin
+    mon_enter  = MON && auto_q && (ctrl_state == ST_GEMM_LOAD) && din_valid && !din_is_weight
+               && ((CL && cl_q) ? cl_a_done : ((a_k + 1'b1 >= dk) && (a_r + 1'b1 >= dm)));
+    mon_switch = MON && (ctrl_state == ST_GEMM_MON) && !mon_iter_done && tile_last && !mon_pass;
+    mon_decide = MON && (ctrl_state == ST_GEMM_MON) && mon_iter_done && !mon_va && !mon_vb;
+    mon_we     = mon_enter || mon_switch || mon_decide;
+    mon_d      = tile_shape_t'(mon_enter  ? 2'd0 :
+                               mon_switch ? 2'd2 :
+                               (mon_est[1] < mon_est[0]) ? 2'd2 : 2'd0);
+  end
+
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      mon_va <= 1'b0; mon_vb <= 1'b0; mon_pa <= 1'b0; mon_pb <= 1'b0; mon_pc <= '0;
+      mon_est[0] <= '0; mon_est[1] <= '0;
+    end else begin
+      mon_va <= MON && (ctrl_state == ST_GEMM_MON) && !mon_iter_done;
+      mon_pa <= mon_pass;
+      mon_vb <= mon_va;
+      mon_pb <= mon_pa;
+      mon_pc <= popcount_mask();
+      if (mon_enter) begin
+        mon_est[0] <= '0; mon_est[1] <= '0;
+      end else if (mon_vb)
+        mon_est[mon_pb] <= mon_est[mon_pb] + (skip_active
+            ? 32'(mon_pc) + (mon_pb ? 32'(NR + NC / 2) : 32'(NR + NC)) + 32'(SCHED2)
+            : 32'(dk) + (mon_pb ? 32'(NR + NC / 2) : 32'(NR + NC)) - 32'd1);
+    end
   logic [LG_K-1:0] lst_kq;
   always_ff @(posedge clk)
     for (int k = 0; k < MAX_K; k++) mask_q[k] <= mask[k];
+  always_ff @(posedge clk)
+    for (int k = 0; k < MAX_K; k++) mask1_q[k] <= mask1[k];
+
+  // Group 1's encoder: the same scan over its own mask (constant 0 unless GROUP).
+  always_comb begin
+    fst1_v = 1'b0; fst1_k = '0;
+    nxt1_v = 1'b0; nxt1_k = '0;
+    for (int k = MAX_K - 1; k >= 0; k--) begin
+      if (mask1[k]) begin
+        fst1_v = 1'b1;
+        fst1_k = k[LG_K-1:0];
+      end
+      if (mask1_q[k] && k > int'(k_cur1)) begin
+        nxt1_v = 1'b1;
+        nxt1_k = k[LG_K-1:0];
+      end
+    end
+  end
 
   // Scanning downward and overwriting leaves the LOWEST match in each output:
   // fst_k = first scheduled step of the tile, nxt_k = the one after k_cur.
@@ -603,7 +884,7 @@ module versaaccel_top
         fst_v = 1'b1;
         fst_k = k[LG_K-1:0];
       end
-      if (mask_q[k] && k > int'(k_cur)) begin
+      if (mask_q[k] && (k > int'(k_cur) || sched_from0)) begin
         nxt_v = 1'b1;
         nxt_k = k[LG_K-1:0];
       end
@@ -616,15 +897,19 @@ module versaaccel_top
   // lst_k for a tile's first step, lst_kq for the rest.
   always_comb begin
     lst_k = '0; lst_kq = '0;
+    lst1_k = '0; lst1_kq = '0;
     for (int k = 0; k < MAX_K; k++) begin
       if (mask[k])   lst_k  = k[LG_K-1:0];
       if (mask_q[k]) lst_kq = k[LG_K-1:0];
+      if (mask1[k])   lst1_k  = k[LG_K-1:0];
+      if (mask1_q[k]) lst1_kq = k[LG_K-1:0];
     end
   end
 
   // --- B10 schedule generator: the entry entering the array this cycle -----
   always_comb begin
     p_v = 1'b0; p_first = 1'b0; p_cap = 1'b0; p_end = 1'b0; p_k = '0;
+    p1_v = 1'b0; p1_k = '0; e0 = 1'b0; e1 = 1'b0;
     bank_ok = !cap_any || !bank_busy[cbank];
     if (ctrl_state == ST_GEMM_PIPE && !g_done) begin
       if (g_tail) begin                         // terminator: flush the last tile
@@ -633,7 +918,31 @@ module versaaccel_top
         if (tile_ready && bank_ok) begin
           p_first = 1'b1; p_cap = cap_any; p_v = fst_v; p_k = fst_k;
           p_end   = !fst_v || (fst_k == lst_k);
+          if (grp_r || grp_c) begin             // idea 4: both groups' first steps
+            e0    = p_end;
+            p1_v  = fst1_v; p1_k = fst1_k;
+            e1    = !fst1_v || (fst1_k == lst1_k);
+            p_end = e0 && e1;
+          end
+          // Grouped + AMORTISE (Genus batch 7: -111 ps on tile_i -> bitmap ->
+          // both groups' first/last encoders -> p_end -> tile_i): a tile never
+          // ends on its first entry. The next cycle ends it from the REGISTERED
+          // masks (nxt_v low), so a tile with at most one live step per group
+          // takes 2 cycles instead of 1; every other tile is unchanged.
+          // Rev 22 batch 10: the same holds with RESHAPE (Genus batch 9, the
+          // combined build: -185 ps from shape_q through the shape-selected
+          // bitmap and the first/last encoders to the clock-gate enables of
+          // g_started, g_tail and tile_i/j). A non-grouped tile whose first
+          // step is also its last ends on the next cycle with no entry (p_v
+          // low, nxt_v low on the registered mask) -- one cycle per such tile.
+          if (GRP || RESHAPE) begin p_end = 1'b0; e0 = 1'b0; e1 = 1'b0; end
         end
+      end else if (grp_r || grp_c) begin        // idea 4: each group until it is done
+        if (!ge0) begin p_v  = nxt_v;  p_k  = nxt_k;  end
+        if (!ge1) begin p1_v = nxt1_v; p1_k = nxt1_k; end
+        e0    = ge0 || !nxt_v  || (nxt_k  == lst_kq);
+        e1    = ge1 || !nxt1_v || (nxt1_k == lst1_kq);
+        p_end = e0 && e1;
       end else begin                            // the rest of the tile
         p_v   = nxt_v; p_k = nxt_k;
         p_end = !nxt_v || (nxt_k == lst_kq);
@@ -647,11 +956,11 @@ module versaaccel_top
   always_comb
     for (int r = 0; r < NR; r++)
       for (int c = 0; c < NC; c++) begin
-        acc_clear_pe[r][c] = pipe && wfirst[(r % span_r) + (c % span_c) + FEED_LAT];
-        cap0[r][c] = acc_clear_pe[r][c] && wcap[(r % span_r) + (c % span_c) + FEED_LAT]
-                   && !wbank[(r % span_r) + (c % span_c) + FEED_LAT];
-        cap1[r][c] = acc_clear_pe[r][c] && wcap[(r % span_r) + (c % span_c) + FEED_LAT]
-                   &&  wbank[(r % span_r) + (c % span_c) + FEED_LAT];
+        acc_clear_pe[r][c] = pipe && wfirst[(r & mask_r) + (c & mask_c) + FEED_LAT];
+        cap0[r][c] = acc_clear_pe[r][c] && wcap[(r & mask_r) + (c & mask_c) + FEED_LAT]
+                   && !wbank[(r & mask_r) + (c & mask_c) + FEED_LAT];
+        cap1[r][c] = acc_clear_pe[r][c] && wcap[(r & mask_r) + (c & mask_c) + FEED_LAT]
+                   &&  wbank[(r & mask_r) + (c & mask_c) + FEED_LAT];
       end
 
   // ==========================================================================
@@ -708,12 +1017,13 @@ module versaaccel_top
   // the logical tile. Square tile: row = tile_i*NR + r, sk = r, as before.
   // Pipelined (B10), the tile comes from the entry itself, and with STREAM
   // (B12) the row lives in the two-tile-row ring.
-  function automatic logic [IA:0] addr_a(int t, int sk, int roff);
+  // h selects the schedule: 0 = khist, 1 = group 1's khist1 (idea 4).
+  function automatic logic [IA:0] addr_a(int t, int sk, int roff, bit h);
     int ka, ti, row, slot;
     logic [IA-1:0] s_n, k_n, a_n, p_n;
     if (skip_active || pipe) begin
-      if (!kvalid[sk]) return '0;
-      ka = int'(khist[sk]);
+      if (!(h ? kvalid1[sk] : kvalid[sk])) return '0;
+      ka = int'(h ? khist1[sk] : khist[sk]);
     end else
     ka = t - sk;
     ti  = pipe ? int'(ktag_i[sk]) : int'(tile_i);
@@ -727,12 +1037,12 @@ module versaaccel_top
   endfunction
 
   // B[t - sk][col], absent outside the matrix. Square: col = tile_j*NC + c, sk = c.
-  function automatic logic [IW:0] addr_b(int t, int sk, int coff);
+  function automatic logic [IW:0] addr_b(int t, int sk, int coff, bit h);
     int kb, col;
     logic [IW-1:0] k_n, p_n, c_n, m_n;
     if (skip_active || pipe) begin
-      if (!kvalid[sk]) return '0;
-      kb = int'(khist[sk]);
+      if (!(h ? kvalid1[sk] : kvalid[sk])) return '0;
+      kb = int'(h ? khist1[sk] : khist[sk]);
     end else
     kb  = t - sk;
     col = col0(pipe ? int'(ktag_j[sk]) : int'(tile_j)) + coff;
@@ -756,9 +1066,16 @@ module versaaccel_top
 
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n) begin
-      dm <= '0; dk <= '0; dp <= '0; skip_q <= 1'b0;
+      dm <= '0; dk <= '0; dp <= '0; skip_q <= 1'b0; auto_q <= 1'b0; grp_q <= '0; cl_q <= 1'b0;
     end else if (ctrl_state == ST_IDLE && start) begin
       dm <= dim_m; dk <= dim_k; dp <= dim_p; skip_q <= skip_en;
+      auto_q <= MONITOR && gemm_en && (tile_shape == 2'd3);
+      grp_q  <= (GRP && gemm_en && (tile_shape == 2'd1 || tile_shape == 2'd2)) ? tile_shape : 2'd0;
+`ifdef VERSAACCEL_CLOAD
+      cl_q   <= CL && gemm_en && cload_en;
+`else
+      cl_q   <= 1'b0;
+`endif
     end
 
   // Distribution network control based on config.
@@ -833,6 +1150,10 @@ module versaaccel_top
     .split_b     (split_b),
     .a_inj       (pe_a_inj),
     .b_inj       (pe_b_inj),
+    .a_in_z      (z_a_q),
+    .b_in_z      (z_b_q),
+    .a_inj_z     (z_ai_q),
+    .b_inj_z     (z_bi_q),
     .acc_clear_pe(acc_clear_pe),
     .pe_out      (pe_out)
   );
@@ -946,9 +1267,12 @@ module versaaccel_top
       drain_busy  <= 1'b0;
       a_r <= '0; a_k <= '0; b_k <= '0; b_c <= '0;
       k_cur <= '0; k_cur_v <= 1'b0; tail_cnt <= '0;
+      k_cur1 <= '0; k_cur1_v <= 1'b0; sch_w <= 1'b0;
       for (int i = 0; i < KHIST; i++) begin
         khist[i]  <= '0;
         kvalid[i] <= 1'b0;
+        khist1[i]  <= '0;
+        kvalid1[i] <= 1'b0;
         ktag_i[i] <= '0;
         ktag_j[i] <= '0;
       end
@@ -956,7 +1280,9 @@ module versaaccel_top
         wfirst[i] <= 1'b0; wcap[i] <= 1'b0; wbank[i] <= 1'b0;
       end
       g_started <= 1'b0; g_tail <= 1'b0; g_done <= 1'b0;
+      ge0 <= 1'b0; ge1 <= 1'b0;
       cbank <= 1'b0; cap_any <= 1'b0; dbank <= 1'b0; ld_busy <= 1'b0;
+      mon_pass <= 1'b0; mon_iter_done <= 1'b0;
       for (int b = 0; b < 2; b++) begin bank_busy[b] <= 1'b0; bank_full[b] <= 1'b0; end
     end else begin
       layer_start <= 1'b0;
@@ -1015,7 +1341,9 @@ module versaaccel_top
               if (AMORTISE) begin                    // empty pipeline, both banks free
                 for (int i = 0; i < KHIST; i++) begin
                   kvalid[i] <= 1'b0; ktag_i[i] <= '0; ktag_j[i] <= '0;
+                  kvalid1[i] <= 1'b0;
                 end
+                ge0 <= 1'b0; ge1 <= 1'b0;
                 for (int i = 0; i < WAVE; i++) begin
                   wfirst[i] <= 1'b0; wcap[i] <= 1'b0;
                 end
@@ -1100,10 +1428,15 @@ module versaaccel_top
             // a_total -- when M*K is an exact multiple of IBUF_DEPTH the
             // truncation makes the threshold 0 and the load terminates after a
             // SINGLE element. Found by tb_gemm_sparse at M=K=16, M*K=256.
-            if ((a_k + 1'b1 >= dk) && (a_r + 1'b1 >= dm)) begin
-              ctrl_state <= ctrl_state_t'(AMORTISE ? ST_GEMM_PIPE
+            // Compressed (idea 1): when the loader has consumed A's last group.
+            if ((CL && cl_q) ? cl_a_done : ((a_k + 1'b1 >= dk) && (a_r + 1'b1 >= dm))) begin
+              ctrl_state <= ctrl_state_t'(mon_enter ? ST_GEMM_MON
+                                         : AMORTISE ? ST_GEMM_PIPE
                                          : skip_active ? ST_GEMM_SCHED : ST_GEMM_COMPUTE);
               gemm_t     <= '0;
+              if (mon_enter) begin
+                tile_i <= '0; tile_j <= '0; mon_pass <= 1'b0; mon_iter_done <= 1'b0;
+              end
             end
           end
         end
@@ -1113,12 +1446,20 @@ module versaaccel_top
         // invalid. One cycle, and only when skipping is active, so the dense
         // path keeps its measured K+NR+NC-1 cycles per tile.
         // ------------------------------------------------------------------
-        ST_GEMM_SCHED: begin
-          khist[0]  <= fst_k;
-          kvalid[0] <= fst_v;
+        ST_GEMM_SCHED: if (SCHED2 && !sch_w) begin
+          sch_w <= 1'b1;                 // monitor builds: mask_q fills this cycle
+        end else begin
+          sch_w     <= 1'b0;
+          khist[0]  <= SCHED2 ? nxt_k : fst_k;
+          kvalid[0] <= SCHED2 ? nxt_v : fst_v;
           for (int i = 1; i < KHIST; i++) kvalid[i] <= 1'b0;
-          k_cur     <= fst_k;
-          k_cur_v   <= fst_v;
+          k_cur     <= SCHED2 ? nxt_k : fst_k;
+          k_cur_v   <= SCHED2 ? nxt_v : fst_v;
+          khist1[0]  <= fst1_k;          // group 1 (idea 4; never valid otherwise)
+          kvalid1[0] <= fst1_v;
+          for (int i = 1; i < KHIST; i++) kvalid1[i] <= 1'b0;
+          k_cur1    <= fst1_k;
+          k_cur1_v  <= fst1_v;
           tail_cnt  <= '0;
           gemm_t    <= '0;
           ctrl_state <= ST_GEMM_COMPUTE;
@@ -1139,9 +1480,19 @@ module versaaccel_top
             kvalid[0] <= nxt_v;
             if (nxt_v) k_cur <= nxt_k;   // hold on exhaustion, or nxt would
             k_cur_v <= nxt_v;            // wrap back to the first step
+            // group 1 (idea 4), in lockstep: one step per cycle each
+            for (int i = KHIST - 1; i > 0; i--) begin
+              khist1[i]  <= khist1[i-1];
+              kvalid1[i] <= kvalid1[i-1];
+            end
+            khist1[0]  <= nxt1_k;
+            kvalid1[0] <= nxt1_v;
+            if (nxt1_v) k_cur1 <= nxt1_k;
+            k_cur1_v <= nxt1_v;
             // Once the schedule is spent, NR+NC-2 more cycles are needed for
-            // the last step to reach PE(NR-1,NC-1).
-            if (!k_cur_v) begin
+            // the last step to reach PE(NR-1,NC-1). Grouped: once BOTH are
+            // spent, and the far corner is that of a half (span_r + span_c).
+            if (!k_cur_v && !k_cur1_v) begin
               tail_cnt <= tail_cnt + 1'b1;
               if (tail_cnt >= 16'(span_r) + 16'(span_c) - 16'd3)
                 ctrl_state <= ST_GEMM_CAP;
@@ -1194,7 +1545,7 @@ module versaaccel_top
         // (from the generator above) enters khist with its tile tag, and its
         // first/capture flags enter the wavefront register alongside.
         // ------------------------------------------------------------------
-        ST_GEMM_PIPE: begin
+        ST_GEMM_PIPE: if (AMORTISE) begin   // unreachable otherwise; keeps its paths out of synthesis
           for (int i = KHIST - 1; i > 0; i--) begin
             khist[i]  <= khist[i-1];
             kvalid[i] <= kvalid[i-1];
@@ -1203,6 +1554,14 @@ module versaaccel_top
           end
           khist[0]  <= p_k;
           kvalid[0] <= p_v;
+          if (GRP) begin                          // idea 4: group 1's history
+            for (int i = KHIST - 1; i > 0; i--) begin
+              khist1[i]  <= khist1[i-1];
+              kvalid1[i] <= kvalid1[i-1];
+            end
+            khist1[0]  <= p1_k;
+            kvalid1[0] <= p1_v;
+          end
           ktag_i[0] <= tile_i;
           ktag_j[0] <= tile_j;
           for (int i = WAVE - 1; i > 0; i--) begin
@@ -1228,8 +1587,17 @@ module versaaccel_top
             end else if (nxt_v) begin
               k_cur <= nxt_k;
             end
+            if (GRP) begin                        // idea 4: group 1 and the done flags
+              if (!g_started) begin
+                if (p_first && !p_end) begin k_cur1 <= fst1_k; ge0 <= e0; ge1 <= e1; end
+              end else begin
+                if (nxt1_v) k_cur1 <= nxt1_k;
+                ge0 <= e0; ge1 <= e1;
+              end
+            end
             if ((p_first || g_started) && p_end) begin   // tile fully issued
               g_started <= 1'b0;
+              if (GRP) begin ge0 <= 1'b0; ge1 <= 1'b0; end
               if (tile_last)
                 g_tail <= 1'b1;
               else if (tile_j + 1'b1 >= n_tiles_j) begin
@@ -1252,6 +1620,27 @@ module versaaccel_top
         // ------------------------------------------------------------------
         // Every tile computed; wait for the last one to leave the buffer.
         // ------------------------------------------------------------------
+        // ------------------------------------------------------------------
+        // Idea 2: walk the tiles in each candidate shape (shape_q is set by
+        // mon_we), then start the GEMM in the cheaper one.
+        // ------------------------------------------------------------------
+        ST_GEMM_MON: begin
+          if (!mon_iter_done) begin
+            if (tile_last) begin
+              tile_i <= '0; tile_j <= '0;
+              if (!mon_pass) mon_pass <= 1'b1;
+              else           mon_iter_done <= 1'b1;
+            end else if (tile_j + 1'b1 >= n_tiles_j) begin
+              tile_j <= '0; tile_i <= tile_i + 1'b1;
+            end else
+              tile_j <= tile_j + 1'b1;
+          end else if (mon_decide) begin
+            tile_i <= '0; tile_j <= '0; gemm_t <= '0;
+            ctrl_state <= ctrl_state_t'(AMORTISE ? ST_GEMM_PIPE
+                                       : skip_active ? ST_GEMM_SCHED : ST_GEMM_COMPUTE);
+          end
+        end
+
         ST_GEMM_FLUSH: begin
           if (!drain_busy && !cap_pend) begin
             ctrl_state <= ST_IDLE;
@@ -1344,20 +1733,28 @@ module versaaccel_top
       // the bottom half repeats the top half's rows for the next NC columns.
       // The legacy path reads a contiguous window bounded by what was written.
       lg_a = int'(ibuf_rd_ptr) + i;
-      if (gemm_mode) f0_a[i] = addr_a(int'(gemm_t), i % span_r, i % span_r);
+      // Rows grouped (idea 4): row i is in group i / (NR/2), skewed within its
+      // half, but keeps its own logical row of the square tile.
+      if (gemm_mode) f0_a[i] = addr_a(int'(gemm_t), i & mask_r, grp_r ? i : i & mask_r,
+                                      grp_r && (i >= NR / 2));
       else           f0_a[i] = {lg_a < int'(ibuf_wr_ptr), lg_a[IA-1:0]};
       // TALL: the right half's A, injected at column NC/2 -- the next NR rows.
-      if (shape == SHAPE_TALL) f0_ai[i] = addr_a(int'(gemm_t), i, NR + i);
+      if (shape == SHAPE_TALL) f0_ai[i] = addr_a(int'(gemm_t), i, NR + i, 1'b0);
+      // Columns grouped: the right half's A is the same rows on group 1's schedule.
+      else if (grp_c)          f0_ai[i] = addr_a(int'(gemm_t), i, i, 1'b1);
       else                     f0_ai[i] = '0;
     end
     for (int j = 0; j < NC; j++) begin
       // Physical column j holds logical column (j mod span_c); in TALL the
       // right half repeats the left half's columns for the next NR rows.
       lg_b = int'(wbuf_rd_ptr) + j;
-      if (gemm_mode) f0_b[j] = addr_b(int'(gemm_t), j % span_c, j % span_c);
+      if (gemm_mode) f0_b[j] = addr_b(int'(gemm_t), j & mask_c, grp_c ? j : j & mask_c,
+                                      grp_c && (j >= NC / 2));
       else           f0_b[j] = {lg_b < WBUF_DEPTH, lg_b[IW-1:0]};
       // WIDE: the bottom half's B, injected at row NR/2 -- the next NC columns.
-      if (shape == SHAPE_WIDE) f0_bi[j] = addr_b(int'(gemm_t), j, NC + j);
+      if (shape == SHAPE_WIDE) f0_bi[j] = addr_b(int'(gemm_t), j, NC + j, 1'b0);
+      // Rows grouped: the bottom half's B is the same columns on group 1's schedule.
+      else if (grp_r)          f0_bi[j] = addr_b(int'(gemm_t), j, j, 1'b1);
       else                     f0_bi[j] = '0;
     end
   end
@@ -1402,6 +1799,26 @@ module versaaccel_top
     end else begin
       for (int i = 0; i < NR; i++) f3_ai_q[i] <= f2_ai_q[i];
       for (int j = 0; j < NC; j++) begin f3_b_q[j] <= f2_b_q[j]; f3_bi_q[j] <= f2_bi_q[j]; end
+    end
+
+  // Zero flags for VERSAACCEL_GATE, registered at the same stage as the data
+  // they describe. A's is taken at the Benes input, in parallel with the Benes
+  // (seven stages, longer than a 16-bit zero test): in GEMM mode the Benes is
+  // straight through (dist_ctrl = '0), so lane i in is lane i out. Outside GEMM
+  // mode the flags stay low and nothing is gated.
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      for (int i = 0; i < NR; i++) begin z_a_q[i] <= 1'b0; z_ai_q[i] <= 1'b0; end
+      for (int j = 0; j < NC; j++) begin z_b_q[j] <= 1'b0; z_bi_q[j] <= 1'b0; end
+    end else begin
+      for (int i = 0; i < NR; i++) begin
+        z_a_q[i]  <= GATE && gemm_mode && (f2_a_q[i]  == '0);
+        z_ai_q[i] <= GATE && gemm_mode && (f2_ai_q[i] == '0);
+      end
+      for (int j = 0; j < NC; j++) begin
+        z_b_q[j]  <= GATE && gemm_mode && (f2_b_q[j]  == '0);
+        z_bi_q[j] <= GATE && gemm_mode && (f2_bi_q[j] == '0);
+      end
     end
 
   always_comb begin
@@ -1509,16 +1926,20 @@ endmodule
 // ibuf / wbuf: one write port, full-array read
 module operand_buffer #(
   parameter int DEPTH = 256,
-  parameter int WIDTH = 16
+  parameter int WIDTH = 16,
+  parameter bit CLR   = 1'b0     // bulk clear port (compressed load + reshape only)
 )(
   input  logic                     clk,
+  input  logic                     clear,
   input  logic                     we,
   input  logic [$clog2(DEPTH)-1:0] waddr,
   input  logic signed [WIDTH-1:0]  wdata,
   output logic signed [WIDTH-1:0]  q [DEPTH]
 );
   always_ff @(posedge clk)
-    if (we) q[waddr] <= wdata;
+    if (CLR && clear) begin
+      for (int i = 0; i < DEPTH; i++) q[i] <= '0;
+    end else if (we) q[waddr] <= wdata;
 endmodule
 
 // a_nz / b_nz: nonzero bitmaps -- bulk clear, set one bit per element

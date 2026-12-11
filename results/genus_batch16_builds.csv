@@ -1,0 +1,3 @@
+build,clock_ns,cell_um2,net_um2,total_um2,slack_ps,violating_paths,pe_array_um2,nz_bitmaps_um2,top_logic_um2
+versaaccel_amortise_reshape,2.5,2745459.036,1391647.52,4137106.556,0.0,0,1266437.286,214978.80599999998,1022622.0659999994
+versaaccel_amortise_reshape,2.7,2733505.11,1371625.565,4105130.675,0.0,0,1127709.774,217200.09600000002,1148367.258

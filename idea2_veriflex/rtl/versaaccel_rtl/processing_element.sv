@@ -24,6 +24,13 @@ module processing_element
   // Data inputs
   input  logic signed [DATA_WIDTH-1:0] a_in,  // Activation / partial sum
   input  logic signed [DATA_WIDTH-1:0] b_in,  // Weight
+  // Zero flags (VERSAACCEL_GATE): a_in / b_in is exactly zero. Detected once in
+  // the operand feed and forwarded in a 1-bit register beside each operand, so
+  // no zero test sits on the multiply path. Tied low without GATE.
+  input  logic                         a_z_in,
+  input  logic                         b_z_in,
+  output logic                         a_z_out,
+  output logic                         b_z_out,
 
   // Data outputs
   output logic signed [ACC_WIDTH-1:0]  result, // Accumulated result
@@ -35,6 +42,17 @@ module processing_element
   logic signed [2*DATA_WIDTH-1:0] mult_result;
   logic signed [ACC_WIDTH-1:0]    acc_reg;
   logic signed [ACC_WIDTH-1:0]    acc_next;
+
+  // ---------- Zero gating (VERSAACCEL_GATE) ----------
+  // A zero operand makes the product zero, so the accumulator can be left alone
+  // without changing any result: its enable drops, which clock gating turns
+  // into a gated clock for the 32 accumulator flops. The flags are registers
+  // (see the ports), so this adds nothing to the multiply path. Rev 22 batch 6
+  // gated the multiplier's inputs as well, with the zero test in front of it:
+  // +41% area from the timing pressure, and no energy saved without clock
+  // gating. Constant 0 without GATE, so the default build is unchanged.
+  logic zero_op;
+  assign zero_op = GATE && (a_z_in || b_z_in);
 
   // ---------- Multiplier ----------
   assign mult_result = a_in * b_in;
@@ -56,7 +74,7 @@ module processing_element
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n)
       acc_reg <= '0;
-    else if (acc_en || acc_clear)
+    else if ((acc_en && !zero_op) || acc_clear)   // a zero product leaves acc unchanged
       acc_reg <= acc_next;
   end
 
@@ -68,9 +86,13 @@ module processing_element
     if (!rst_n) begin
       a_out <= '0;
       b_out <= '0;
+      a_z_out <= 1'b0;
+      b_z_out <= 1'b0;
     end else begin
       a_out <= a_in;
       b_out <= b_in;
+      a_z_out <= GATE && a_z_in;
+      b_z_out <= GATE && b_z_in;
     end
   end
 

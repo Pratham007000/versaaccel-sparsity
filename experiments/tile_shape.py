@@ -87,6 +87,42 @@ def run(model_iter, inputs, call, family):
     return rows
 
 
+def run_per_input(model_iter, inputs, call, family, chunk=8, tag=""):
+    """C5: like run(), but inputs go through `chunk` at a time and only per-input
+    cycle counts are kept, so memory stays bounded at hundreds of inputs.
+    Rows: model, input, layer, kind, NR, NC, variant, M, K, P, dense, skip."""
+    rows = []
+    for name, model in model_iter:
+        t, orders = time.time(), None
+        for i0 in range(0, len(inputs), chunk):
+            cap = tg.Capture(model)
+            for x in inputs[i0:i0 + chunk]:
+                call(model, x)
+            cap.close()
+            if orders is None:
+                orders = {NC: tg.shared_orders(family, cap.layers, NC) for _, NC in SHAPES}
+            for lname, rec in cap.layers.items():
+                B = rec["b_nz"]
+                bcol = B.sum(0).astype(np.float64)
+                nzs = [float((A.sum(0) * bcol).sum()) for A in rec["a_nz"]]   # non-zero products
+                geoms = [(NR, NC, NR, NC, "virtual") for NR, NC in SHAPES] + \
+                        [(NR, NC, sr, sc, "fission") for NR, NC, sr, sc in FISSION]
+                for NR, NC, sr, sc, kind in geoms:
+                    Bs = B[orders[NC][lname]] if lname in orders[NC] else B
+                    for v, Bv in (("original", B), ("wshared", Bs)):
+                        for j, A in enumerate(rec["a_nz"]):
+                            d, sk = cycles_rect(A, Bv, NR, NC, sr, sc)
+                            rows.append((name, i0 + j, lname, kind, NR, NC, v,
+                                         A.shape[0], B.shape[1], B.shape[0], d, sk, nzs[j]))
+            del cap
+            print(f"    {name}{tag}: {min(i0 + chunk, len(inputs))}/{len(inputs)}"
+                  f"  {time.time()-t:6.0f}s", flush=True)
+        del model
+    import pandas as pd
+    return pd.DataFrame(rows, columns=["model", "input", "layer", "kind", "NR", "NC", "variant",
+                                       "M", "K", "P", "dense", "skip", "nz"])
+
+
 def report_fission(d):
     """B15: the RTL's three shapes, with their real (half-array) fill."""
     d = d[d.kind == "fission"].copy()
@@ -161,7 +197,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", type=int, default=16)
     ap.add_argument("--texts", type=int, default=24)
+    ap.add_argument("--per-input", type=int, default=0,
+                    help="C5: N inputs per model, streamed; writes tile_shape_by_input_n{N}.csv")
+    ap.add_argument("--family", default="resnet,bert")
     args = ap.parse_args()
+    if args.per_input:
+        n, parts = args.per_input, []
+        if "resnet" in args.family:
+            print(f"ResNet-50 on {n} images, streamed")
+            parts.append(run_per_input(tg.resnet_models(), tg.resnet_inputs(n),
+                                       lambda m, x: m(x), "resnet"))
+        if "bert" in args.family:
+            print(f"BERT on {n} sentences, streamed")
+            parts.append(run_per_input(tg.bert_models(), tg.bert_inputs(n),
+                                       lambda m, x: m(**x), "bert"))
+        out = os.path.join(tg.RESULTS, f"tile_shape_by_input_n{n}_{args.family.replace(',', '_')}.csv")
+        pd.concat(parts).to_csv(out, index=False)
+        print("wrote", out)
+        return
     print(f"ResNet-50 on {args.images} images")
     rows = run(tg.resnet_models(), tg.resnet_inputs(args.images), lambda m, x: m(x), "resnet")
     print(f"BERT on {args.texts} sentences")

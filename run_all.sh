@@ -4,6 +4,8 @@
 #
 #   ./run_all.sh            everything except re-profiling     (~4.5 h on an M-series laptop)
 #   ./run_all.sh --quick    skip the multi-hour runs            (~50 min)
+#   (the full run includes the pre-submission weeks 1-3, ~9 h more: 200 inputs,
+#    TinyLlama-1.1B from the Hugging Face hub, batch-12 VCDs)
 #   ./run_all.sh --profile  ALSO re-profile the traces first    (+ ~2 h, needs network once)
 #
 # Needs: Python 3.11 + requirements.txt, and Icarus Verilog 13 for the RTL steps.
@@ -55,6 +57,8 @@ step "7.12 cost model vs RTL (B3)"        $PY experiments/costmodel_vs_rtl.py
 step "2.7-2.8 tile height + regrouping"   $PY experiments/tile_geometry.py --images 16 --texts 24
 step "2.9 tile shape"                     $PY experiments/tile_shape.py
 step "2.9 bandwidth budget (B16)"         $PY experiments/tile_shape_bandwidth.py
+step "2.9b prior-art policies, static rule" $PY experiments/tile_shape_prior.py
+step "2.9e energy model (batch 12 fit)"  $PY experiments/energy_model.py
 
 # --- RTL (section 7, B13, B15) -----------------------------------------------
 step "RTL suite (13,215 golden checks)"   bash idea2_veriflex/rtl/scripts/run_all_tb.sh
@@ -75,9 +79,20 @@ if [ $QUICK = 0 ]; then
   step "B10/B12 amortised + streamed RTL, ~75 min" $PY experiments/amortise_rtl.py
   step "2.8 at 200 inputs, sample 0 (B14), ~45 min" $PY experiments/tile_geometry.py --images 200 --texts 200 --chunk 10 --seed 0
   step "2.8 at 200 inputs, sample 1 (B14), ~45 min" $PY experiments/tile_geometry.py --images 200 --texts 200 --chunk 10 --seed 1
+  step "2.9c tile shape at 200 inputs (C5), ~2 h"  $PY experiments/tile_shape.py --per-input 200
+  step "2.9c policies with bootstrap CIs (C5)"     $PY experiments/tile_shape_policies.py
+  step "2.9h accuracy-recovered oBERT (90%), ~3 min" $PY experiments/tile_shape_obert.py
+  step "2.9c sensitivity sweep (C6), ~1.5 h"       $PY experiments/tile_shape_sens.py
+  step "2.9c TinyLlama-1.1B (C4), ~3 h, 8 GB ok"   $PY experiments/llm_tile_shape.py --n 40 --calib 32 --ppl 16
+  step "2.9d TinyLlama regrouping (C7), ~40 min"   $PY experiments/llm_regroup.py
+  step "2.9d regrouping exact in fp32 (C7)"        $PY experiments/llm_regroup.py --check-fp32
+  step "batch 12 VCDs (skip on/off, 36 windows)"   $PY experiments/make_activity.py --batch12
+  step "batch 13 VCDs (square + tall, 36 windows)" $PY experiments/make_activity.py --batch13
+  step "batch 12 compute windows"                  $PY experiments/power_windows.py
   # the 16-input run writes the committed CSVs; re-run it last so they stay current
   step "2.7-2.8 tile height + regrouping (final)"   $PY experiments/tile_geometry.py --images 16 --texts 24
 fi
 
+step "results workbook (results/paper_results_summary.xlsx)" $PY experiments/make_results_workbook.py
 step "A2 audit: report numbers vs results/"  $PY experiments/audit_report_numbers.py
 echo; echo "=== all steps completed ==="

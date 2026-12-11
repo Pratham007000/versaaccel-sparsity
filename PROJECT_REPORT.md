@@ -24,7 +24,7 @@ registered stages with narrow address arithmetic, the configuration pins and the
 are registered, and the CPE is six stages. Cost: 4 cycles per GEMM, none per tile; every RTL
 suite and measurement re-verified on all four builds, and every result in §2–§7 stands, with
 the fixed RTL-versus-accounting offsets 4 cycles larger. Genus run 3 is set up
-(`syn/genus/run_college.sh`).
+(`syn/genus/run_genus.sh`).
 
 **Revision 19 — 2026-10-04. The cost model is corrected, and the headline with it (§3.0).**
 Adopting the RTL's fill and structure terms (B11, B6) exposed that two of the published model's
@@ -887,6 +887,408 @@ claimed. (2) Operand bandwidth enters the cost model only
 as the cap above, not as a modelled memory system (B16). (3) Novelty against reshapeable-array
 prior art must be established in related work (B17).
 
+#### 2.9b Against prior-art shape policies, and a rule that needs no inputs (B1, A2; 2026-12-04)
+
+`experiments/tile_shape_prior.py` re-scores `results/tile_shape.csv` (no new inference). Every
+policy picks one shape per layer without seeing the held-out inputs; all are scored on held-out
+skip cycles at 256 PEs, as speedup over a fixed 16×16 array that also skips. The prior-art
+policies are modelled on this project's cycle model, not on their hardware.
+
+| Model | SPOTS-style | ReDas-style | one-sided + structure | **static rule** | profiled | oracle | profiled, regrouped |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| BERT, 90% pruned | 1.000 | 1.000 | 1.000 | **1.968** | 1.968 | 1.968 | 2.056 |
+| ResNet-50, 90% pruned | 0.993 | 0.993 | 1.054 | **1.188** | 1.209 | 1.209 | 1.308 |
+| ResNet-50, dense | 1.145 | 1.145 | 1.223 | 1.145 | 1.223 | 1.223 | 1.223 |
+| ResNet-50, 2:4 | 1.134 | 1.134 | 1.196 | 1.134 | 1.196 | 1.196 | 1.200 |
+| BERT, dense | 1.001 | 1.001 | 1.001 | 1.001 | 1.001 | 1.001 | 1.001 |
+
+- *SPOTS-style:* activation-narrow shapes only (4×64, 8×32, 16×16), chosen by layer dimensions —
+  SPOTS switches tall vs several small arrays per layer from the filter count, and its narrow
+  edge always faces the im2col side. *ReDas-style:* all five shapes, chosen by dense cycles (shape
+  for fit, no sparsity input). *One-sided + structure:* SPOTS's direction with our selection
+  signal. *Profiled:* all five shapes by skip cycles on the calibration inputs. *Static rule:*
+  below. *Oracle:* best shape per layer on the held-out inputs.
+- **Where the zeros are in the weights, choosing the direction is the whole gain.** On pruned BERT
+  both prior-art policies get nothing (1.00×); every layer wants the weight-narrow shape, which
+  neither considers. On pruned ResNet they lose slightly (0.99×); ours gets 1.19–1.21×.
+- **Where the zeros are in the activations, SPOTS's direction is already right** (dense ResNet:
+  one-sided + structure = ours = 1.223×). There the contribution is only choosing *which*
+  activation-narrow shape from structure (+6.8% over SPOTS-style), not the direction.
+- **The static rule** uses no inputs at all: W(s) = skip cycles with the real weight zeros and
+  dense activations (exact from the weights); take the shape with the lowest W(s), unless the
+  weights gain < 5% over 16×16 and the layer reads a ReLU output, in which case take the lowest-W
+  activation-narrow shape. It equals the oracle on pruned BERT (100% of layers) and reaches 1.188×
+  vs 1.209× on pruned ResNet (74% of layers match). It cannot see activation structure, so on
+  dense ResNet it falls back to shape-for-fit (1.145×); there a few calibration inputs are needed
+  (profiled: 96–100% of layers match the held-out oracle).
+- The 5% threshold is not tuned: 1.0–1.2 give 1.182–1.188× on pruned ResNet and identical
+  results elsewhere. A first version that forced activation-narrow shapes on every ReLU layer
+  scored 1.007× on pruned ResNet: there 90% weight pruning outweighs the ReLU zeros and 28 of 54
+  layers want 64×4. Both versions are kept in the record.
+- Caveats: 8 calibration + 8 held-out images, 12 + 12 sentences (the `tile_shape.py` defaults);
+  the 200-input re-run is checklist item C5. Unstructured magnitude pruning only (C4).
+
+#### 2.9c Week 2: 200 inputs, an LLM, sensitivity and a first energy model (C1, C4–C6; 2026-12-05)
+
+**200 inputs per model (C5).** `tile_shape.py --per-input 200` streams inputs (memory bounded),
+`tile_shape_policies.py` scores whole networks on 100 held-out inputs with 95% bootstrap
+intervals (2,000 resamples). Speedup over fixed 16×16 with skipping, 256 PEs:
+
+| Model | SPOTS-style | ReDas-style | static rule | profiled = oracle |
+|:--|--:|--:|--:|--:|
+| BERT, 90% pruned | 1.000 | 1.000 | **1.968** | 1.968 |
+| ResNet-50, 90% pruned | 0.993 | 0.993 | **1.189** [1.186, 1.191] | 1.210 [1.207, 1.212] |
+| ResNet-50, dense | 1.143 | 1.143 | 1.143 | 1.221 [1.219, 1.224] |
+| ResNet-50, 2:4 | 1.131 | 1.131 | 1.131 | 1.196 |
+
+The 16-input numbers of §2.9b move by ≤ 0.003; every interval is narrower than ±0.003.
+
+**An LLM pruned the current way (C4).** TinyLlama-1.1B (bfloat16 weights), every decoder linear
+layer pruned one-shot per output row; Wanda implemented from its formula (|W|·‖X‖₂, input norms
+from the dense model on 32 × 256 WikiText-2 tokens). Prefill of 128-token WikiText-2 sequences
+(`llm_tile_shape.py`, 20 + 20 inputs). Perplexity on 16 × 512 test tokens:
+
+| TinyLlama-1.1B | Perplexity | SPOTS / ReDas-style | ours (static = profiled = oracle) | shapes chosen |
+|:--|--:|--:|--:|:--|
+| dense | 10.8 | 1.000 | 1.000 | 16×16 ×154 |
+| magnitude 50% | 39.6 | 1.000 | 1.052 | 64×4 ×154 |
+| Wanda 50% | 15.7 | 1.000 | 1.059 | 64×4 ×152, 32×8 ×2 |
+| Wanda 2:4 | 36.9 | 1.000 | 1.058 | 64×4 ×154 |
+
+- The direction result carries over: every layer wants the weight-narrow shape, the static rule
+  finds it for all 154 layers, and the prior-art policies gain nothing.
+- **The size of the gain does not carry over.** At the 50% sparsity LLMs tolerate, a 4-wide
+  column tile is all-zero at a k-step only ~6% of the time (0.5⁴), so the gain is 5–6%, not 2×.
+  2:4 does not help: its groups run along K, the tile's narrow edge along output channels.
+  State this as a limit; regrouping output channels (§2.8) for LLMs is the obvious follow-up.
+- LLM activations have no exact zeros (max 0.1% per layer): cycle counts are identical across
+  inputs (coefficient of variation 0), which is why 40 inputs suffice.
+
+**Sensitivity (C6, `tile_shape_sens.py`, 20 + 20 inputs).** Speedup over the square shape:
+
+| Model | PEs | SPOTS-style | ReDas-style | static rule | profiled |
+|:--|--:|--:|--:|--:|--:|
+| ResNet-50 50% | 256 / 1024 | 1.145 / 1.126 | 1.145 / 1.126 | 1.125 / 1.126 | 1.223 / 1.142 |
+| ResNet-50 70% | 256 / 1024 | 1.134 / 1.124 | 1.134 / 1.124 | **1.033** / 1.111 | 1.207 / 1.139 |
+| ResNet-50 90% | 256 / 1024 | 0.994 / 1.037 | 0.994 / 1.037 | 1.189 / 1.067 | 1.211 / 1.088 |
+| BERT 50% | 256 / 1024 | 1.001 / 1.001 | 1.001 / 1.001 | 1.036 / 1.001 | 1.036 / 1.001 |
+| BERT 70% | 256 / 1024 | 1.000 / 1.001 | 1.000 / 1.001 | 1.255 / 1.031 | 1.255 / 1.031 |
+| BERT 90% | 256 / 1024 | 1.000 / 1.001 | 1.000 / 1.001 | 1.968 / 1.445 | 1.968 / 1.445 |
+
+- The **profiled** policy (shape chosen from a few calibration inputs) is the best or tied in
+  every cell. That, not the static rule, is the method to put forward.
+- **The static rule fails at intermediate CNN sparsity** (ResNet 70%: 1.033 vs 1.134 for
+  shape-for-fit): the weights alone clear the 5% threshold, but the activation zeros pay more.
+  It is reliable where weight zeros dominate (Transformers and LLMs at any level, CNNs at 90%).
+  The threshold was not retuned after seeing this.
+- The gain shrinks at 1024 PEs (BERT 90%: 1.97 → 1.45), as §2.7 predicts.
+
+**Whole-model energy (C1): built, not yet trustworthy.** `energy_model.py` fits
+E = e_cyc·cycles + e_mac·(non-zero products) per build from its two Genus compute-window runs:
+fixed 16×16 (AMORTISE, batch 9) 63.0 pJ/cycle + 7.6 pJ/product; reshapeable (combined build,
+shape fixed, batch 11) 62.7 + 11.3. Both calibration runs have the same cycle count (K = 8, so
+skipping changes almost nothing), so the fit cannot separate the two terms. It puts 80–97% of
+the energy on products, and an 8-bit product at 7.6 pJ in 45 nm is not credible. Under it,
+choosing the shape saves ≤ 7% within one build (pruned BERT), and the reshapeable build costs
+1.3–1.5× more, mostly its compressed-load path. **No energy claim from this model** (batch 12 result: §2.9e). Batch 12
+must run the same operands with skipping on and off (same data, different cycles) on a longer
+K, with a reshape-only build, to separate the terms and validate the model (checklist C2).
+
+#### 2.9d Week 3: channel regrouping on the LLM, RTL for batch 12 (C7, B2, B3, D1–D3; 2026-12-06)
+
+**Output-channel regrouping for TinyLlama (`experiments/llm_regroup.py`, `results/llm_regroup.csv`).**
+§2.8's regrouping, rewritten for a Llama decoder so the network's output does not change:
+the residual stream gets one order shared by every o_proj and down_proj output (the embedding,
+every RMSNorm weight, the q/k/v/gate/up input columns and the final norm follow it); gate and up
+share one order per layer (down's input columns follow); v is permuted only inside each kv head
+(o_proj's input columns for the 8 query heads of that group follow); q and k are not permuted,
+because RoPE pairs dimension j with j+64. Orders come from `tile_geometry.greedy_tiles`, one per
+narrow-edge width. Activations have no exact zeros, so cycles are the weights-only count W(s).
+
+| Pruning | shape only | 16×16 regrouped | shape + regrouping | shapes chosen |
+|:--|--:|--:|--:|:--|
+| magnitude 50% | 1.052 | 1.002 | 1.064 | 64×4 on all 154 layers |
+| Wanda 50% | 1.059 | 1.002 | 1.071 | 64×4 (152), 32×8 (2) |
+| Wanda 2:4 | 1.058 | 1.002 | 1.071 | 64×4 on all 154 layers |
+
+Regrouping adds ~1.2 points on top of the shape choice and almost nothing on its own: at 50%
+unstructured sparsity a 4-wide column tile rarely becomes all-zero in a k-step, whatever the
+order. **Exactness (C7):** in bfloat16 the full model's perplexity moves by ≤ 0.1% (e.g. Wanda
+50% 15.534 → 15.532) and the max logit difference is 0.31 on a scale of ~33 (summation-order
+rounding); in fp32 on the first two decoder layers (`--check-fp32`) the max |logit difference| is
+3.3·10⁻⁵ on a scale of 14.4 with 100% top-1 agreement, so the rewrite itself is exact.
+Conclusion for the paper: the LLM result stays at 5–7%; say so, and keep regrouping as a credited
+compiler step, not a headline.
+
+**What the RTL can show.** The bidirectional RESHAPE build has three shapes (16×16, 8×32, 32×8).
+On the cycle model those three capture 1.40× of the 1.97× (BERT, 90%) and 1.15× of the 1.21×
+(ResNet-50, 90%) that all five shapes give. 4×64/64×4 needs 4-way array fission, a large RTL
+change; it is deferred and the five-shape numbers stay cycle-model results. Hardware numbers
+come from the three-shape build.
+
+**Batch 12 (package `versaaccel_batch12.zip`, results expected in OUTPUT_r29).**
+- `-DSYSTOLIC_ZGATE` (B3): the systolic PE holds its accumulator when either operand is zero
+  (S2TA-style zero-value gating; Genus turns the enable into a clock gate). Golden testbenches pass.
+- B2 reframed: a systolic array has no skipping, so orientation muxes on it would change only the
+  dense fit. The comparison "fixed vs reshapeable, same everything else" is instead the
+  `amortise` vs `amortise_reshape` pair on VersaAccel.
+- `tb_regroup.sv +VCDOFF=1` dumps the skip-OFF run of the same operands; `make_activity.py
+  --batch12` writes 36 compute-window VCDs: reshape-only build 2 sparsities × 2 geometries
+  (g1 32×8×64, g2 16×16×32, both filling IBUF/WBUF) × 3 shapes × skip on/off; fixed 16×16 the same
+  for shape 0; systolic and zero-gated systolic, dense and pruned 90%. Window names are listed in
+  `activity/<build>.windows`, which `syn_genus.tcl` now reads.
+- Runs: amortise_reshape, amortise, systolic zgate, systolic default (2.5 ns, clock gated, power),
+  and the combined build at 2.55 ns without power (D4).
+- After results: refit E = e_cyc·cycles + e_mac·products per build on the on/off pairs (C1) and
+  check it against the held-out windows (C2).
+
+#### 2.9e Genus batch 12 results (OUTPUT_r29; D1–D5, B3, B5, C1, C2; 2026-12-06)
+
+All five runs finished; all 36 compute windows have power. Parsed by
+`experiments/genus_batch12.py` into `results/genus_batch12_builds.csv` and
+`results/genus_batch12_power.csv`. Cell area throughout, as in every earlier batch: the batch 12
+`SUMMARY.txt` printed cell + wire-load net area (systolic 1.288 mm² total = 0.917 mm² cells);
+`syn_genus.tcl` now prints both (D5; the numeric slack fix from week 3 works).
+
+| Build (clock gated) | Clock | Cell area | vs AMORTISE | Slack | 
+|:--|--:|--:|--:|--:|
+| systolic 16×16 | 2.5 ns | 0.917 mm² | — | 0 |
+| systolic + zero gating (B3) | 2.5 ns | 1.341 mm² | — | 0 |
+| VersaAccel AMORTISE (fixed 16×16) | 2.5 ns | 2.032 mm² | 1.000 | 0 |
+| **AMORTISE + RESHAPE (square / 8×32 / 32×8)** | 2.5 ns | **3.091 mm²** | **+52.1%** | **−15.5 ps** (808 paths) |
+| combined: AMORTISE + compressed load + square/tall + monitor (D4) | 2.55 ns | 2.420 mm² | +19.1% | 0 |
+
+**D1/B5: the bidirectional build costs +52.1% area and misses 2.5 ns by 15.5 ps.** This repeats
+batch 5 (+42.7–57.4% for three shapes on the default build), now on the AMORTISE base. Where the
+1.059 mm² goes: PE array +0.305 mm² (+24.1%; the split muxes on both operand chains), the two
+non-zero bitmaps +0.107 mm² (both double), and **top-level logic outside the named blocks +0.634
+mm²** (0.428 → 1.062 mm²; the shape-dependent load addressing and operand routing). The worst
+path runs inside a PE: the neighbour's `b_out` through the WIDE split mux into the multiplier and
+accumulator. Reported overheads for comparison: square + tall +12.9% (batch 8), ReDas +35.3%,
+ISLPED 2024 +4.9%.
+
+Per area, the three-shape build loses on every workload: its best cycle gains (§2.9, per-tile
+fill: pruned BERT 1.40×, pruned ResNet 1.15× or 1.28× regrouped, dense ResNet 1.16×) divided by
+1.521 give 0.92×, 0.76× (0.84×), 0.76×. With the fill amortised the gains are smaller still.
+**Bidirectional reshaping is not worth building as this RTL implements it.** The orientation
+result stands as a cycle-level and compile-time result; the hardware that pays for itself is
+square + tall, for weight-pruned networks (§7.16: 1.24× per area on pruned BERT). Two thirds of
+the bidirectional overhead is top-level load and routing logic, not the array, so a leaner
+implementation may exist; that is RTL work, not measured.
+
+**Energy at the same shape and the same work (direct measurement, no model).** Reshape build ÷
+fixed build, skip on, square shape: dense 1.286× (g1) / 1.278× (g2), 90% pruned 1.174× / 1.202×.
+**The bidirectional build pays 17–29% more energy per MAC before any shape is chosen.** Choosing a
+shape inside the reshape build moves energy with the cycle count only where cycles change: on
+g2 dense, WIDE runs 55 cycles instead of 65 and uses 9.7% less energy than square; TALL on the
+same 16-row operand runs as many cycles as square and uses 65.6% more.
+
+**Skipping on vs off (same operands).** The skip-off runs take only 2–6 more cycles: in every
+window the cycle count is set by draining the M×P outputs (16 per cycle), not by K, so the
+batch 12 geometry still does not make skipping save time. It saves energy anyway, by not
+clocking the skipped steps: fixed build, dense 19.1% (g1) / 27.8% (g2), 90% pruned 8.0% / 11.8%.
+
+**C1/C2: the two-term energy model does not validate.** `energy_model.py` now fits
+E = e_cyc·cycles + e_mac·(non-zero products) by least squares on each build's skip-on windows:
+fixed 71.3 pJ/cycle + 7.5 pJ/product (4 windows), reshape 87.5 + 10.6 (12 windows). Errors are in
+`results/energy_model_fit.csv`: in-sample up to 16% (fixed) and 46% (reshape, TALL on g2); with
+one geometry held out and only square windows used to fit, **10–25% on square windows and up to
+51% on reshaped ones**. Because cycles hardly vary, the fit cannot tell per-cycle from per-product
+energy (e_mac again absorbs operand and register toggling and is not a multiplier energy). Under
+the model, the reshape build's whole-model energy is 1.24–1.41× the fixed build's for every
+model and policy (best case pruned BERT, profiled shape, 1.235×), which matches the direct
+measurement's sign and size. **Paper: no modelled whole-model energy numbers. Quote the measured
+per-MAC energies above, with the window caveats, and say the bidirectional build costs energy.**
+
+**B3: zero gating on the systolic array.** Measured energy per MAC: dense 1.435 → 1.288 pJ/MAC
+(−10.2%), 90% pruned 0.884 → **0.664** (−24.9%). Flop annotation is 58% (default) and 76% (gated);
+unannotated flops get Genus's default toggle rate, so part of the saving may be the coverage
+difference. **On energy per MAC, a zero-gated systolic array beats
+VersaAccel AMORTISE on 90%-pruned operands (0.664 vs 0.836 pJ/MAC).** VersaAccel's case is cycles
+(skipping finishes sparse work sooner), not energy per operation; the paper must say so. The gated build's
+area (+46.3%) is an RTL artefact: the RTL wrote the product in two branches and Genus built two
+multipliers per PE (full adders 26.6k → 55.9k). Fixed (one named product, golden test passes;
+every signal's waveform is identical to before, so batch 12's VCDs stay valid); its area needs
+one re-synthesis.
+
+**D4: the combined build meets 2.55 ns** at 2.420 mm² (batch 9: 2.698 mm² and −185 ps at 2.5 ns
+with N1 also in). Use 2.55 ns for it in the paper, or leave it out.
+
+**Decision (2026-12-06): the paper's hardware is square + tall.** A leaner bidirectional build
+cannot win either: the PE-array split muxes alone cost 0.305 mm², +15.0% of the fixed build, and
+the only workload that needs WIDE (dense ResNet) gains 1.16×, so even with zero top-level
+overhead it would break even (1.16 / 1.15). Square + tall pays on weight-pruned networks
+(§7.16). The bidirectional, per-layer orientation result stays in the paper as the cycle-model
+and compile-time result that motivates the hardware, with the measured +52.1% as the reason only
+the tall direction is built.
+
+**Batch 13 (package `versaaccel_batch13.zip`, results expected in OUTPUT_r30).**
+- `systolic_top zgate` re-synthesised with the one-multiplier RTL on batch 12's VCDs.
+- `versaaccel_top amortise_tall` (AMORTISE + RESHAPE_TALL, no compressed load, no monitor): the
+  square + tall cost measured on the same base as the fixed build. 24 windows: dense / 90%
+  pruned × g1, g2, g3 × square / tall × skip on / off.
+- `versaaccel_top amortise` on the same 12 operand sets (square).
+- New geometry g3 = 8×32×16 (K = 32, still fills IBUF 256 / WBUF 512). In simulation skipping
+  changes its cycle count (fixed build 69 → 57; tall 101 → 66 pruned, 101 → 79 dense), unlike g1
+  and g2, so the energy fit finally sees cycles move at fixed work.
+- `make_activity.py --batch13` writes the VCDs; `power_windows.py` trims them.
+
+#### 2.9f Genus batch 13 results (OUTPUT_r30; 2026-12-07)
+
+All three runs finished with all 38 windows (`experiments/genus_batch12.py OUTPUT_r30 batch13` →
+`results/genus_batch13_builds.csv`, `results/genus_batch13_power.csv`). The fixed AMORTISE build
+reproduces batch 12 to the last digit (2.032 mm², every pJ/MAC identical), so the flow is
+deterministic and batches compare directly.
+
+| Build (2.5 ns, clock gated) | Cell area | vs AMORTISE | Slack | Mean PE cell |
+|:--|--:|--:|--:|--:|
+| systolic + zero gating, RTL fixed | 0.922 mm² | (systolic 0.917, +0.6%) | 0 | — |
+| AMORTISE (fixed 16×16) | 2.032 mm² | 1.000 | 0 | 4,935 µm² |
+| **AMORTISE + square/tall** | **2.567 mm²** | **+26.3%** | **−5.6 ps** (631 paths) | 6,075 µm² |
+| combined at 2.55 ns (batch 12, for reference) | 2.420 mm² | +19.1% | 0 | 5,355 µm² |
+| AMORTISE + square/8×32/32×8 (batch 12) | 3.091 mm² | +52.1% | −15.5 ps | 6,098 µm² |
+
+**Square + tall costs +26.3% at 2.5 ns, twice the +12.9% batch 8 measured on the default base.**
+The growth is in every PE, not at the cut: the mean PE grows 23% and every row grows alike, while
+a 16-bit 2:1 mux is ~40 µm². The fixed build meets 2.5 ns with zero margin; adding the split puts
+it 5.6 ps over, and the violating paths are spread over the array (from the split select into the
+cut column's accumulators, and ordinary `b_out` → multiplier → accumulator paths far from the
+cut). Genus answers by up-sizing every multiplier. The same split in the combined build at 2.55 ns
+costs only +8.5% per PE. **The overhead is mostly timing pressure, so the fair comparison is both
+builds at a relaxed clock (batch 14).** The bidirectional build's PE array grows by the same 23%,
+so the difference between the two directions is the top-level logic (+0.156 mm² tall-only
+against +0.634 mm²) and the bitmaps.
+
+**Per area at 2.5 ns, square + tall breaks even on pruned BERT:** the fill-amortised tall gain
+(1.26×, §7.13) divided by 1.263 is 1.00×; pruned ResNet 1.12 / 1.263 = 0.89×.
+
+**Energy, measured directly (no model).** Square + tall ÷ fixed, square shape, skip on: dense
+1.281 / 1.271 / 1.278 (g1 / g2 / g3), 90% pruned 1.19 / 1.223 / 1.217. Same as the bidirectional
+build (§2.9e), consistent with the up-sized PEs being the cost. Tall ÷ square inside the tall
+build: on g1 (M = 32, tall tiles fill) **pruned 0.929, dense 1.117**, the orientation result in
+energy: tall pays where the weights are sparse and costs where they are not. On g2 / g3 (M = 16 /
+8) tall tiles are half or three-quarters padding and cost 1.21–1.91×; real layers have M ≫ 32.
+
+**Skipping saves energy at the same work** (same operands, skip off → on), fixed build: dense
+19% / 28% / 38% (g1 / g2 / g3), 90% pruned 8% / 12% / 21%. g3 is the geometry where skipping also
+shortens the run (69 → 58 / 57 cycles).
+
+**The two-term energy model is dropped.** With g3 the cycle count finally varies at fixed work,
+and the fit still fails: E = e_cyc·cycles + e_mac·nz, fit on skip-on windows with one geometry
+held out, has median error 21% (fixed) and 44% (tall), worst 35% and 82%; adding all products as
+a third term makes it worse. Energy here depends on where the zeros fall relative to the tile and
+on padding, which neither count sees. **Paper: measured per-MAC energies on these windows only;
+no whole-model energy.**
+
+**B3 settled.** With the RTL fixed, zero gating costs +0.6% area. Dense energy is unchanged
+(1.436 vs 1.435 pJ/MAC: batch 12's −10% was the annotation difference, now 59% in both); at 90%
+pruning it saves 21% (0.884 → **0.698** pJ/MAC). A zero-gated systolic array still beats VersaAccel
+AMORTISE on pruned energy per MAC (0.698 vs 0.836). VersaAccel's argument is cycles.
+
+**Batch 14 (package `versaaccel_batch14.zip`, results expected in OUTPUT_r31).** Fixed and square +
+tall builds at 2.6 and 2.7 ns, clock gated, power on `activity/<short>_b14.windows` (fixed: dense /
+pruned g1 and g3, square; square + tall: the same plus tall on g1). Gives area, slack and energy
+overhead at equal relaxed clocks, and so perf / area against clock for the paper.
+
+#### 2.9g Genus batch 14 results: clock sweep (OUTPUT_r31; 2026-12-08)
+
+`results/genus_batch14_builds.csv`, `results/genus_batch14_power.csv` (power CSVs of batches 12–14
+now carry a `clock_ns` column). All four runs meet timing. 2.5 ns rows are batch 13's.
+
+| Clock | Fixed | Square + tall | Overhead | PE array | Perf / area, pruned BERT (1.26×) | pruned ResNet (1.12×) |
+|--:|--:|--:|--:|--:|--:|--:|
+| 2.5 ns | 2.032 mm² | 2.567 mm² | +26.3% | +23.4% | 0.997 | 0.886 |
+| 2.6 ns | 1.904 mm² | 2.355 mm² | +23.7% | +20.7% | **1.019** | 0.906 |
+| 2.7 ns | 1.793 mm² | 2.299 mm² | +28.2% | +26.1% | 0.983 | 0.874 |
+
+**The timing-pressure explanation (§2.9f) was wrong.** Relaxing the clock shrinks both builds, and
+square + tall stays 24–28% larger at every clock. Against the fixed build's best operating point
+(2.7 ns), the best square + tall point (2.6 ns) delivers 0.997× the throughput per area on pruned
+BERT. **On the fill-amortised base, square + tall breaks even on pruned BERT and loses ~10% on
+pruned ResNet at every clock.**
+
+The cost is in every PE, and it is arithmetic: at 2.7 ns the mean PE is 4,066 µm² fixed and 5,114
+µm² square + tall, with full adders 32.5k → 57.2k and ~8,100 more flops (~32 per PE). The PE RTL
+is the same module in both builds; only one row of 2:1 operand muxes (column 8), the shape-
+dependent clear/capture wavefront index (`r % span_r + c % span_c`) and the split selects differ.
+Both builds are limited by the same PE multiply-accumulate paths at slack 0. Why Genus builds a
+larger multiplier/accumulator in every PE of the tall build is not established by these reports.
+
+**Energy at equal clocks** (g1, skip on). Square + tall ÷ fixed at the square shape: dense 1.281 /
+1.141 / 1.202, pruned 1.190 / 1.142 / 1.228 (2.5 / 2.6 / 2.7 ns). Using the tall shape on the pruned
+operands: 1.106 / 1.073 / 1.154 of the fixed build. The orientation effect inside the build holds
+at every clock (tall ÷ square, pruned 0.929 / 0.940 / 0.940, dense 1.117 / 1.106 / 1.104) but is
+smaller than the build's own overhead. Fixed build pJ/MAC falls with the clock (dense 3.370 →
+2.780, pruned 0.836 → 0.784) as cells shrink.
+
+**Where this leaves the hardware claim.** As implemented, the reshape hardware does not pay on the
+fill-amortised array: break-even per area at best, 7–15% more energy. What it does pay on is the
+per-tile-fill array (batch 8: +12.9%, 1.24× per area on pruned BERT), where part of the tall gain
+was the shorter fill. The orientation result itself (cycles, which orientation, why, chosen at
+compile time) is unaffected. If the per-PE growth can be removed, the remaining overhead
+(bitmaps +0.072 mm², top-level logic +0.154 mm² at 2.7 ns) is +12.6%, i.e. 1.12× per area on
+pruned BERT: worth one diagnostic run before writing.
+
+#### 2.9h An accuracy-recovered 90%-sparse BERT (2026-12-08)
+
+The pruned BERT above is one-shot magnitude pruning without fine-tuning, so its zero pattern is
+realistic but its accuracy is not. `experiments/tile_shape_obert.py` runs the same policies, unchanged,
+on **oBERT** (Kurtic et al., EMNLP 2022; `RedHatAI/oBERT-12-downstream-pruned-unstructured-90-mnli`):
+BERT-base pruned to 90% unstructured *during* MNLI fine-tuning. Encoder linear-weight sparsity
+measured at 90.00%; MNLI-matched accuracy measured **83.90%** on 1,000 validation pairs (model card
+83.85%; dense BERT-base ~84.5%). 200 MNLI pairs, first 100 calibrate, last 100 held out, 2,000-sample
+bootstrap (`results/tile_shape_obert.csv`, traces in `results/tile_shape_obert_by_input.csv.gz`).
+
+| | SPOTS-style | ReDas-style | static rule | profiled = oracle | + channel regroup |
+|:--|--:|--:|--:|--:|--:|
+| oBERT 90%, 83.9% MNLI-m | 1.001 | 1.001 | **1.834** | **1.834** | 1.929 |
+| (magnitude-pruned BERT 90%, for comparison) | 1.000 | 1.000 | 1.968 | 1.968 | 2.056 |
+
+Shapes chosen: 64×4 on 72 of 73 layers, as for the magnitude-pruned BERT. The regroup column is
+against original-order 16×16 (the same definition as the 2.056); `tile_shape_obert.csv`'s `wshared`
+row (1.759) is against regrouped 16×16. **The orientation gain does not come from untuned pruning:**
+an accuracy-recovered model keeps 93% of it (1.83× vs 1.97×).
+
+#### 2.9i Genus batch 15: the per-PE growth was the clear-wavefront modulo (OUTPUT_r32; 2026-12-10)
+
+**Hypothesis (from §2.9g).** In `versaaccel_top.sv` the per-PE clear/capture wavefront index was
+`(r % span_r) + (c % span_c)` with `span_r`/`span_c` 32-bit `int`s that are only known at run time
+in reshaping builds, so Genus synthesised a modulo (divider) on the clear path of all 256 PEs. Every
+span is a power of two, so the modulo was replaced by `& mask` (6-bit `mask_r`/`mask_c`, set per
+shape, overridden for grouped halves), also in the feed addressing. Simulation is unchanged:
+`reshape_rtl.py --tall-only` byte-identical (0 errors), bidirectional random 0 errors,
+`amortise_rtl.py --quick` CSV byte-identical to the pre-change RTL (its one-cycle offsets predate
+the change).
+
+**Result** (`results/genus_batch15_builds.csv`, `genus_batch15_power.csv`; all at slack 0):
+
+| build | clock | cell area | vs fixed | PE array vs fixed | perf/area BERT (1.26×) | ResNet (1.12×) |
+|:--|--:|--:|--:|--:|--:|--:|
+| fixed (control, = batch 13) | 2.5 ns | 2.032 mm² | – | – | 1.00 | 1.00 |
+| square + tall | 2.5 ns | 2.323 mm² | **+14.3%** | +1.3% | **1.102** | 0.980 |
+| square + tall | 2.7 ns | 2.095 mm² | **+16.8%** (vs batch 14 fixed 1.793) | +4.6% | **1.078** | 0.959 |
+
+Before the fix: +26.3% at 2.5 ns (failing by 5.6 ps), +23.7% / +28.2% at 2.6 / 2.7 ns. **The
+hypothesis holds**: the PE array is now within 1.3% of the fixed one at 2.5 ns, adder cells are
+equal (28,834 vs 28,921 ADDF/ADDH), and what remains is bitmaps (+0.070 mm²) and top-level
+load/feed logic (+0.196 mm²) — the +12.6% predicted in §2.9g plus ~2 points. **Square + tall now pays
+on the fill-amortised array too: 1.08–1.10× per area on pruned BERT** (break-even ~26%); pruned
+ResNet stays just below break-even (0.96–0.98×).
+
+**Energy (g1/g3, skip on).** Square + tall ÷ fixed at the square shape: pruned 1.074 / 1.063,
+dense 1.020 / 1.048 (2.5 / 2.7 ns; g3 1.03–1.07) — 2–7%, down from 14–28%. Tall shape on pruned
+operands vs the fixed array: 1.023 / 1.022. Tall ÷ square inside the build: pruned 0.952 / 0.961,
+dense 1.125 / 1.114.
+
+**Bidirectional, batch 16 (OUTPUT_r33, 2026-12-11; `results/genus_batch16_builds.csv`, area only).**
+The three-shape build (`amortise_reshape`) on the mask-fix RTL: **2.745 mm² at 2.5 ns, +35.1%**
+over fixed (was 3.091 mm², +52.1%, failing by 15.5 ps in batch 12), slack 0; 2.734 mm² at 2.7 ns,
+**+52.4%** over batch 14's fixed 1.793 mm² (Genus barely shrinks it at the relaxed clock). The PE
+array is now equal to the fixed one (1.266 vs 1.264 mm² at 2.5 ns); the overhead is bitmaps
+(+0.106 mm²) and top-level routing/load logic (+0.595 mm²). Perf/area on pruned BERT (tall gain
+1.26×): 0.933 at 2.5 ns, 0.827 at 2.7 ns. **Rule 1 stands, now measured:** +35.1% exceeds the
+~26% break-even.
+
 ### 2.10 Related work for §2.7–§2.9 — what is and is not new (B17, three passes)
 
 > **First pass, 2026-10-03, not exhaustive.** Web search over reshapeable systolic arrays,
@@ -978,10 +1380,10 @@ Sparseloop-based studies) is done.
 while selection's rises) and per-layer tile *orientation* chosen from measured structure (§2.9).
 
 **Third pass (2026-10-16) — reordering for zero-skipping, tile granularity, sparsity-driven shape.**
-This pass found the closest prior work to §2.8, and some of it is from this group.
-- **The group's own ISQED 2026 paper permutes a different axis, for a different purpose (read in
+This pass found the closest prior work to §2.8.
+- **An ISQED 2026 paper permutes a different axis, for a different purpose (read in
   full, 2026-11-07).** Chaitanya, Bhargav & Rao (ISQED 2026, *Sparsity Aware Pre-processing for
-  Systolic Array Dataflow Acceleration*, IIIT Bangalore, DOI 10.1109/ISQED69900.2026.11534747) put a
+  Systolic Array Dataflow Acceleration*, DOI 10.1109/ISQED69900.2026.11534747) put a
   hardware pre-processing block between the host and a 4×4 output-stationary array. Per 4×4 tile
   it swaps **columns of the sparse weight matrix A and the matching rows of B — the reduction
   dimension k** — so that zeros land at the tile's corner positions (A₁, A₁₆, then (A₂, A₅) and
@@ -1047,6 +1449,115 @@ This pass found the closest prior work to §2.8, and some of it is from this gro
   supporting compiler step, positioned against ISQED 2026 first.
 - §2.9 tile shape — *mechanism not new* (credit SPOTS); the *per-layer, bidirectional,
   structure-driven choice and its quantification* are still new after three passes.
+
+**Fifth pass (2026-12-04) — systematic, 2019–2026, aimed at breaking §2.7–§2.9.** Web search
+only (titles, abstracts, excerpts); conference proceedings were not browsed issue by issue.
+
+| Work | What it does | Hits |
+|:--|:--|:--|
+| ReDas (Han et al., IEEE TC 2024) | Fine-grained reshaping (129 logical shapes, 3 dataflows on 128×128); a mapper picks shape + dataflow **per layer**; 4.6× over a fixed array | §2.9: per-layer shape selection *for dense fit* is prior art. §2.9's "fit" baseline must be described as ReDas-style. |
+| SCALE-Sim (Samajdar et al., 2018) | Aspect-ratio sweep at fixed PE count; best shape varies by dataflow and layer | §2.9 background |
+| FEATHER (Tong et al., ISCA 2024) | Per-layer dataflow **and layout** co-switching, low overhead | §3–§5 positioning |
+| Trapezoid (Yang, Emer, Sanchez, ISCA 2024); HiT (ISCA 2026) | One array across dense → highly sparse; 19.7×/4.3×/2.9× perf/area over TPU/SIGMA/Flexagon | Baseline expectations for "flexible sparse array" papers |
+| S2TA (Liu et al., HPCA 2022); VEGETA (Jeong et al., HPCA 2023); HighLight (Wu et al., MICRO 2023) | Structured / hierarchical sparsity on systolic arrays; S2TA's baseline is a systolic array **with zero-value clock gating** | §2.4/§7.7: "structure beats density on a systolic array" is established; ours is a confirmation on unmodified models |
+| Activation Concentration (arXiv 2606.00567, IISWC 2026 sub.) | Column-level sparsity on a systolic array is far below element-level (80% → ~5%) | §2.4/§7.7, same point, 2026 |
+| P4E / HE-PEx (Aharoni et al., 2022); Tight Compression (2021) | Permute rows/columns after pruning to create all-zero tiles; zero-tile gains reported at 2×2 and 16×16 tiles, larger for the smaller tiles | §2.8; anticipates §2.7's size effect for weights |
+| SASP (Palacios et al., arXiv 2411.10285) | Tile pruning whose tile equals the array size; larger tiles cost achievable sparsity at fixed accuracy. It does not sweep skip savings over array size on unmodified models | §2.7: related (pruning-time trade-off), not the same claim |
+| Sense (TVLSI 2023); VUSA (MOCAST 2025); FlexiSAGA (SAMOS 2025) | Channel clustering + balanced pruning on systolic; virtual upscaling for weight sparsity; configurable H/W with 7 dataflows | Related systolic-sparsity designs to cite |
+| *Sixth pass, 2026-12-04* | | |
+| VUSA (Helal et al., MOCAST 2025) | Weight-stationary array that virtually widens (extra virtual columns) when weights are sparse | §2.9: closest hardware to "shape follows weight sparsity", but one direction, fixed physical shape, no per-layer orientation choice. Cite next to SPOTS |
+| FlexNPU / FlexNN (Frontiers HPC 2025; arXiv 2403.09026) | Per-layer dataflow schedule chosen from layer shape, reuse and sparsity structure | §3–§5 and §2.9: per-layer structure-aware mapping exists; not array orientation |
+| SCALER (ACM 2026) | Per-layer runtime mapper; per-tile choice of inner/outer/Gustavson from tile sparsity | §3–§5 positioning |
+| HiT (Xiang et al., ISCA 2026); SegFold (Wu et al., ISCA 2026) | Sparsity-adaptive matmul arrays (1.93× perf/area over Trapezoid); dynamic intra-tile dataflow | Top-venue bar for flexible sparse arrays; not the same axis |
+| MaskPE (arXiv 2611.26432); DATE 2026 LBR "sparsity-aware dense-sparse scheme" | Bitmap-steered weight placement + zero-weight MAC gating on a systolic array | §7.16 clock gating / skipping: engineering prior art |
+
+**Revised novelty after five passes:**
+- §2.9 — the only claim that still stands as new: choosing each layer's orientation from *where*
+  its zeros are (weights vs activations), in both directions, on unmodified pruned models, on
+  top of — and separated from — ReDas-style shape-for-fit. Must cite SPOTS (mechanism) and ReDas
+  (per-layer reshaping) up front, and must answer "SPOTS + ReDas + a mux" directly.
+- §2.7 — *narrowed*: the size effect itself is anticipated (P4E's p^(mn), SASP). What remains is
+  joining it with the ≥16×16 selection threshold into an operating window. Supporting result.
+- §2.8 — *not a contribution*: P4E and Tight Compression do the same post-pruning permutation for
+  zero tiles. Keep only as a compiler step that §2.9 uses, credited.
+- §2.4/§7.7 — *not a contribution*: established (S2TA, tile-wise sparsity, Activation
+  Concentration). Use as motivation.
+- Sixth pass corrected two rows of the fifth (P4E's tile-size direction; SASP's claim was overstated) and
+  added VUSA as a second neighbour of §2.9. Still no work found that picks orientation per layer from
+  where the zeros are. Web search cannot list DATE/DAC/ICCAD 2025–2026 programmes title by title; that
+  check (via DBLP / IEEE Xplore, with a library login) is the last open part of B17.
+
+**Full reading of the three closest works (A3, 2026-12-04).** Read in full (ar5iv HTML), not
+from abstracts.
+
+| | SPOTS (TACO 2022) | ReDas (IEEE TC 2024) | VUSA (MOCAST 2025) | **This work** |
+|:--|:--|:--|:--|:--|
+| Shapes | one tall 128×4, or four 32×4 | 129 logical shapes on 128×128 (4×4 granularity), plus 3 dataflows | N×A physical, grows virtually to N×M along columns | five shapes at 256 PEs (4×64 … 64×4) |
+| Chosen per | layer (mode register) | layer (mapper) | job/window, at run time | layer, at compile time |
+| Chosen from | filter count vs array height ("depending on the structure of a layer") | GEMM dimensions, tiling, DRAM model; **no sparsity input** | per-row count of non-zero weights | **where the layer's zeros are**: weights (exact) and, optionally, calibration activations |
+| Direction | narrow edge always faces im2col (activations) | any, for fit | weight side only | **both**; flips per layer |
+| Sparsity exploited | weights (SSL group pruning + retraining) and activations (on-the-fly bitmap) | none | unstructured weights only | unstructured weights and ReLU activations, unmodified pruned models |
+| Overhead reported | none separately (8.611 mm² total, 45 nm) | +35.3% area, PE-array power +149% vs a TPU-like array (28 nm) | normalised only (16 nm) | +12.9% (square + tall, §7.16) |
+
+- Per-layer reshaping is **not** new (SPOTS, ReDas, Planaria). Choosing the *direction* from the
+  zeros' location is what none of them does; §2.9b quantifies it: 1.00× (prior-art policies) vs
+  1.97× on pruned BERT.
+- SPOTS's text and tables disagree in places (§3.4 says two sub-arrays, Table 1 four; "square"
+  in the abstract vs 32×4; accuracy "within 1–2%" vs an 8-point ResNet drop in Table 2). Cite
+  its mechanism, not those numbers.
+
+**Seventh pass: a systematic 2023–2026 search (A4, 2026-12-04).** DBLP's API now sits behind a
+bot check, so the search used the OpenAlex and arXiv APIs (scripted, title and abstract):
+20 OpenAlex queries ("systolic array" + sparse/sparsity/pruning + shape, reshape, aspect ratio,
+transpose, orientation, fission, partition, tile; reconfigurable/flexible systolic + sparse;
+output-channel reordering/permutation + sparse accelerator), publication date ≥ 2023, top 50
+each by relevance → 516 unique works; 4 arXiv queries → 10 works from 2023 on. A title screen
+(accelerator AND sparsity AND a shape/reconfiguration/reordering term) kept 36, read as abstracts.
+New ones that matter, none of which picks the array's orientation per layer from where the zeros are:
+
+| Work | What it does | Relation to this work |
+|:--|:--|:--|
+| FG-VerSA (VLSI-SATA 2026), 4×4 FPGA prototype | breaks the systolic array's vertical accumulation path at run time so several sparse vectors run in one sub-array | **closest new hit**: run-time fission of the reduction path for row-level sparsity; one direction, no per-layer orientation choice from the abstract. Needs a full read (IEEE Xplore). |
+| VerSA (Electronics 2024), 256×256 | paths and SRAM buffers between rows allow early termination on sparse GEMMs; 1.21–1.60× | effective array height adapts to sparsity (cf. §2.7's tile-height window); not orientation |
+| HYTE (ISCA 2025), DRT (ASPLOS 2023) | choose the *data* tile's size and shape from the sparsity pattern for buffer reuse | memory tiling, not the PE array's shape; cite to pre-empt "sparsity-aware tile shape is known" |
+| FSMM (ICCAD 2024) | reorders matrix columns to balance sparsity, then picks a datapath by sparsity | reordering + selection, but for load balance/compression, not k-step skipping or array shape |
+| Transformer reconfiguration (ISLPED 2024) | systolic array reconfigured between encoder and decoder modes | reconfiguration overhead anchor: +4.9% area, +3.9% energy (abstract) |
+| "Let the Zeros Take the Faults" (Zenodo preprint 2026) | permutes input/output channels of a weight-stationary array in software to put pruned weights on faulty PEs | same "permutation is free" observation as §2.8, different goal (fault tolerance) |
+
+Everything else in the 36 is GPU/CPU sparse kernels, GCN/SpMM, attention-specific or N:M datapath
+work. Still open for A4: full texts of FG-VerSA and FSMM, and a title-by-title look at the
+DATE/DAC/ICCAD 2025–2026 programmes, which needs the library login. The search scripts and hit
+lists were kept outside the repository (they were one-off API calls).
+
+**External anchors for our hardware numbers (B4, B5).** Sources read in full text: the TPU
+paper (Jouppi et al., ISCA 2017), Gemmini (Genc et al., DAC 2021, Fig. 3 and Fig. 6a), and the
+45 nm energy table in "Dark Memory and Accelerator-Rich System Optimization" (Pedram et al., 2017,
+Table I; integer ops from placed-and-routed Verilog). Area is scaled by (node ratio)², which
+ignores the planar-vs-FinFET difference: a sanity check, not a measurement.
+
+| | Our systolic array (batch 9) | TPU v1 matrix unit | Gemmini spatial array |
+|:--|:--|:--|:--|
+| MACs, datatype | 256, INT16 × INT16 → 32-bit | 65,536, 8-bit | 256 (16×16); datatype not stated with the area |
+| Node, clock | 45 nm (gsclib045, slow, 1.0 V), 400 MHz | 28 nm, 700 MHz | Intel 22FFL, 500 MHz (area figure) |
+| Area | 0.917 mm² total → 3,580 µm²/MAC | "a quarter" of a die ≤ half of Haswell's 662 mm² → ≤ ~83 mm², ≤ ~1,260 µm²/MAC | 116K µm² (Fig. 6a; 120K at 500 MHz in Fig. 3) → ~455 µm²/MAC |
+| Scaled to that node | — | 3,580 × (28/45)² ≈ 1,390 µm² (1.1× the TPU's upper bound) | 3,580 × (22/45)² ≈ 860 µm² (1.9× Gemmini) |
+| Energy | 1.44 pJ/MAC dense, compute phase, clock gated | not reported per MAC | not reported per MAC |
+
+- **Area is in the expected range.** Our per-MAC area, scaled, lands within 1.1–1.9× of two
+  published systolic arrays while using 16-bit operands (a 16-bit multiplier is roughly four
+  times an 8-bit one). Nothing suggests an inflated baseline; if anything ours is lean.
+- **Energy is in the expected range.** At 45 nm a 16-bit integer multiply costs 0.62 pJ and a
+  16-bit add 0.18 pJ (Pedram et al., Table I), so the arithmetic alone of a 16-bit MAC with a
+  32-bit accumulate is ≈ 0.8–1.0 pJ. Our 1.44 pJ/MAC (slow corner, including pipeline registers,
+  clock and control) is 1.4–1.8× that floor, which is what a register-heavy systolic PE costs.
+  Gemmini reports the same effect qualitatively: its TPU-like array draws 3.0× the power of the
+  NVDLA-like one "due to its pipeline registers".
+- **B5, reshape overhead:** ours +12.9% area (square + tall, §7.16; the bidirectional
+  reshape-only figure comes with batch 12); ReDas +35.3% area and +149% PE-array power vs a
+  TPU-like array; the ISLPED 2024 encoder/decoder systolic reconfiguration +4.9% area, +3.9% energy;
+  SPOTS reports no separate overhead. Planaria's figure still has to be read from the paper.
+- For the paper: quote anchors as "consistent with", never as a calibration; state the 16- vs
+  8-bit difference and the naive area scaling.
 
 ---
 
@@ -2419,9 +2930,9 @@ streaming parts only).
 
 ### 7.14 Synthesis run 2, and the operand feed pipelined (Rev 20)
 
-**Run 2 (2026-10-29/30, college machines).** Genus 21.10-p002_1, `gsclib045` **slow corner**
+**Run 2 (2026-10-29/30, Genus machines).** Genus 21.10-p002_1, `gsclib045` **slow corner**
 (`slow_vdd1v0`, 0.9 V, 125 °C — B1b), identical constraints for all designs, hierarchy kept,
-`syn/genus/syn_college.tcl`. Nine runs finished their reports (a `report_summary` call in the
+`syn/genus/syn_genus.tcl`. Nine runs finished their reports (a `report_summary` call in the
 script aborted each one just before the VCD power step and `write_db`, so power below is
 vectorless; fixed for run 3). Worst slack converted to the critical-path delay it implies:
 
@@ -2620,6 +3131,261 @@ activity, so ratios are ±~20%; there is no clock tree before CTS, in any design
 of slack at 2.5 ns, through the Benes control +488 ps; the CPE's slowest stage meets 2.5 ns
 exactly. Its cost is therefore in cycles, not clock period — measured in §4.3 (B2).
 
+### 7.16 Rev 22 — the six proposed mechanisms, built and measured
+
+The workbook's *Proposed Next Work* sheet listed six ideas that build on the finding that
+structure, not density, decides what skipping saves. (They are numbered N1–N6 here, as on that
+sheet, to keep them apart from the project plan's Ideas 1–4.) Each RTL mechanism is a compile-time
+option, off by default. After each one, the default build was re-run on all three suites
+(`run_all_tb.sh`, `run_gemm_shapes.sh`, `run_sparse_sweep.sh`) and compared byte for byte with the
+saved baseline: identical every time. Every option build also passes all 11 benches with the
+option idle, at the default build's cycle counts. Go/no-go numbers for N1, N4 and N5 come from
+`experiments/novelty_gonogo.py`; area, timing and energy come from Genus batches 6–8 (45 nm,
+slow corner, 2.5 ns; the synthesis subsection at the end of this section).
+
+| # | Mechanism | Option | Verified on the RTL | Result | Cost (Genus, cell area vs default 1.875 mm²) |
+|:--|:--|:--|:--|:--|:--|
+| N1 | k-slice-compressed load | `VERSAACCEL_CLOAD` + `cload_en` | 120 GEMMs (96 real slices), 0 errors; load cycles = accounting exactly; compute unchanged | load −15.6% / −9.8% (pruned BERT / ResNet), end to end 1.14× / 1.08× on the RTL's 1-element bus; dense BERT +1.8% (bitmap overhead) | none measurable (1.842 mm², within run-to-run variation); meets 2.5 ns |
+| N2 | structure monitor (bitmap popcount picks the tile shape) | `VERSAACCEL_MONITOR` (+ `RESHAPE_TALL`) | 32 GEMMs: choice = accounting argmin 32/32, 0 errors, overhead 9 / 19 cycles + 1 per tile | vs the best fixed shape: 1.037× pruned BERT, 1.055× pruned ResNet | +12.1% with the tall array it needs; the monitor itself ≈ 0 (square + tall alone +12.9%); meets 2.5 ns |
+| N3 | structure-aware skip term | Python (`structure_cost_model.py`) | against the measured accounting, which the RTL equals | skip cycles at T = 8/32/64 predicted within 0.1–0.2% (BERT), 1.9–7.1% (ResNet) from T = 4 and 16 | — |
+| N4 | grouped skipping, 2 groups of 8 | `VERSAACCEL_GROUP` (± `AMORTISE`) | 153,600 checks + 78 real slices, 0 errors; RTL = accounting + the square tile's offset | skipping gain alone (fill once per GEMM, K = 32): 1.21× pruned BERT, 1.08–1.10× ResNet | +27.9% (per-tile fill); +30.1% over AMORTISE (fill once); both meet 2.5 ns |
+| N5 | causal-attention skipping | analysis only | — | ≤1.2% of OPT-125m MACs at L ≤ 128; ~15% at L = 2048 | — |
+| N6 | skip-or-gate | `VERSAACCEL_GATE` | all suites, cycle-identical to default | **no-go**: with clock gating in both builds, +2.6% / +5.2% energy per MAC (dense / pruned) | +1.4% over default + clock gating; meets 2.5 ns |
+
+**N1 — skip the load.** The skip unit is a k-slice, but an uncompressed load transfers every zero
+in it. With `cload_en` each operand arrives as, per 16 slices, one bitmap word followed by the
+elements of the nonzero slices only; the loader takes the held word's lowest set bit as the slice
+being received, so a zero slice costs no cycle, and write addresses come from adders. Slices never
+sent are never read, because the compressed load forces skipping on. Across the full traces
+(go/no-go), the load saved is 6–8% on ResNet (A) and 23–25% on the 90%-pruned models; it buys
+1.06–1.34× end to end only while the design is load-bound on a one-element bus, and ≤ 1.02× at 16
+elements per cycle. So it is a memory-traffic and energy result, not a speed one.
+
+*With the reshapeable array (batch 9).* N1 was first built for square tiles only. Combining it with
+square + tall exposed two things:
+- The reshape builds' bitmaps use half-tile granules, so each element's bit now comes from its own
+  row or column, not from the 16-wide slice index.
+- A tall tile spans two of the format's 16-row A slices, and a wide tile two 16-column B slices.
+  Such a tile can schedule a step whose slice was sent for one half but not the other, and then
+  read the unsent half: stale data, so a wrong result. In compressed-load + reshape builds only,
+  the operand buffers are now cleared as each GEMM starts, so an unsent slice reads as the zeros
+  it is. This costs no cycles.
+
+Both fixes were found by the first combined-build test, on real ResNet operands. Neither changes a
+build synthesised before: with square tiles only, both reduce to the original logic.
+
+**N2 — measure, don't predict.** After the load, the controller walks every tile once per
+candidate shape, popcounts each tile's mask from the bitmaps the load has just built, and runs the
+cheaper shape. It is exact by construction, needs no training, and beats either fixed shape on
+real layers because it chooses per GEMM. This turns §5.2's negative result (the learned predictor
+does not beat a constant) into a design rule: the information is already in the bitmaps.
+
+**N3 — a structure term for the cost model.** Modelling each k-column's zero probability as
+Beta(a, b) gives f(T) = B(a+T, b) / B(a, b), two parameters fixed by two measured sizes. Fitted per
+layer at T = 4 and 16, it predicts the saving at 8, 32 and 64 to 1.00–1.03× of measured, except
+ResNet at T = 64 (0.85×). Extrapolating from one size as if zeros were independent gives 0.23–1.35×,
+and the density-based i.i.d. fallback is worse again (§2.5). Results: `results/structure_cost_model.csv`.
+
+**N4 — grouped skipping.** Each tile edge splits into two groups of 8 with their own k-schedules,
+using the reshape midline cut and its second operand feed; the output tile stays 16×16, and
+`tile_shape` picks rows (1) or columns (2). Over full layers (go/no-go), groups of 8 lift the
+saving from 14% to 21% on dense ResNet (rows), and from 23% to 42% on pruned BERT (columns);
+grouping the wrong edge gains nothing. On the RTL's small slices (K = 8, 16), grouping gives
+1.23–1.28× over square skipping, but almost all of that is the half-array's shorter fill (24
+cycles instead of 32 per tile): 720 of 845 cycles on BERT, 1,200 of ~1,250 on ResNet. The
+skipping gain itself needs longer K, measured at K = 32 with enlarged
+simulation buffers (`group_rtl.py --big`, 26 real slices, 0 errors, per-tile accounting exact).
+With the fill paid once per GEMM (AMORTISE, groups in lockstep), what remains is the skipping
+itself:
+
+| Slices (K = 32) | square skip saves | rows grouped | columns grouped | better edge vs square |
+|:--|--:|--:|--:|--:|
+| BERT 90% pruned, fill per tile | 10.8% | 23.3% | 32.2% | 1.32× |
+| BERT 90% pruned, **fill once** | 22.8% | 24.6% | **36.4%** | **1.21×** |
+| ResNet dense, fill per tile | 6.7% | 22.2% | 19.4% | 1.20× |
+| ResNet dense, **fill once** | 16.1% | **22.0%** | 16.1% | **1.08×** |
+| ResNet 90% pruned, fill per tile | 9.8% | 23.9% | 26.8% | 1.23× |
+| ResNet 90% pruned, **fill once** | 21.8% | 25.3% | **28.6%** | **1.10×** |
+
+So grouping's own skipping gain, on the RTL, is 1.08–1.21×, on the edge the zeros favour:
+columns for pruned weights, rows for ReLU activations (columns gain exactly nothing on dense
+ResNet, as the go/no-go predicted). Same direction as the full-layer analysis, smaller because
+these slices are short (K = 32).
+With AMORTISE the two groups start every tile together (lockstep) and the fill is paid once per GEMM.
+
+**N5 — causal attention.** A causal mask makes the upper triangle of QKᵀ and the matching
+k-slices of P·V exactly zero; the existing skip logic already skips them. At the profiled
+lengths, attention is 0.7–2.7% of OPT-125m's MACs (L = 32–128), so the gain is at most ~1.2%; it
+reaches ~15% only at L = 2048. No hardware is warranted.
+
+**N6 — skip what you can, gate what you can't.** A zero operand that cannot be skipped (its
+k-slice is not all-zero) still switches the multiplier and accumulator. The first version (batch 6)
+forced the multiplier inputs to zero and held the accumulator: +40.6% area, −78 ps, and −3.8% /
++2.5% energy (dense / pruned) — the zero test sat in front of every multiplier. The second version
+detects zeros once in the feed pipeline, beside the Benes stage, forwards a 1-bit flag with each
+operand through the PE registers, and only holds the accumulator; Genus clock gating turns the
+hold into clock-tree savings. Results are bit-identical and cycles unchanged. Measured against the
+default build with the same clock gating (batch 7): +1.4% area, +2.6% / +5.2% energy. The flags
+toggle with the data, the gated accumulators' enables toggle with them, and step skipping has
+already removed most zero work. **N6 is a no-go.** What does save energy is clock gating itself,
+below.
+
+#### Synthesis: Genus batches 6–8
+
+All at 45 nm (gsclib045), slow corner, 2.5 ns (400 MHz). Cell area (wiring excluded). Energy is
+per MAC over the compute window, from the simulated operand activity (VCD), as in §7.15.
+
+| Build | Batch | Cell area | vs default | Slack @ 2.5 ns | Energy dense / 90% pruned (pJ/MAC) |
+|:--|:--|--:|--:|--:|:--|
+| default | 6 | 1.875 mm² | — | 0 | 4.22 / 2.56 |
+| default + clock gating | 7 | 1.946 mm² | +3.8% | 0 | **3.12 / 1.35** (−26% / −47%) |
+| N6 gate + clock gating | 7 | 1.973 mm² | +5.2% | 0 | 3.20 / 1.42 |
+| N1 cload | 8 | 1.842 mm² | −1.7% (variation) | 0 | — |
+| AMORTISE | 8 | 1.932 mm² | +3.0% | 0 | — |
+| square + tall (`RESHAPE_TALL`) | 8 | 2.117 mm² | +12.9% | 0 | — |
+| square + tall, two-cycle schedule prime | 8 | 2.101 mm² | +12.1% | 0 | — |
+| N2 monitor (square + tall) | 7 | 2.101 mm² | +12.1% | 0 | — |
+| N4 group | 7 | 2.398 mm² | +27.9% | 0 | — |
+| N4 group + AMORTISE | 8 | 2.514 mm² | +34.1% (+30.1% over AMORTISE) | 0 | — |
+
+Every build meets 400 MHz; each critical path ends in the PE multiply-accumulate. Three timing
+fixes got them there:
+- **monitor:** shape → mask → 256-wide encoder was one cycle, −248 ps. The schedule is now primed
+  in two cycles: one cycle per tile, counted in the monitor's estimate, so the choice stays exact.
+- **group:** the midline-cut select was decoded on the MAC path, −20 ps. It is now registered,
+  which is harmless because it is fixed for a whole GEMM.
+- **group + AMORTISE:** tile index → bitmaps → both groups' first/last-step encoders → tile end →
+  tile index was one cycle, −111 ps. A tile now never ends on its first entry. Against the
+  previous RTL, on 126 random GEMMs, outputs are identical, and cycles grow only when a tile has at
+  most one live step per group: then by at most 1 per GEMM, because output-drain stalls absorb the
+  rest. On real K = 32 slices, cycles are unchanged.
+
+**Clock gating is the largest energy result in the project's RTL.** Genus's inferred clock gating
+(1,100 integrated clock-gate cells) costs +3.8% area. It cuts energy per MAC by 26% dense and 47%
+on 90%-pruned operands. On pruned operands the registers of skipped steps stop clocking: register
+power falls from 11.2 to 5.4 mW. It should be the default flow, and §7.15's energy numbers read as
+"without clock gating".
+
+**Square + tall is restated.** Batch 5 put the square + tall array at +20.6% area, missing 2.5 ns
+by 42 ps (about 8% below the default build's ~430 MHz). In batch 8 the same build meets 2.5 ns at
++12.9%. The likely cause is the
+registered midline-cut select added for N4, which the reshape builds share. The two-cycle schedule
+prime saves only another 0.8 points, so it is not needed outside the monitor. On claim 22's basis
+(square + tall gains 1.40× on pruned BERT and 1.12× on pruned ResNet), the gain per area is now
+**1.24× on pruned BERT** (was 1.16×, or 1.07× at its own clock) and **0.99× on pruned ResNet**
+(break-even, was 0.93×), both builds at 2.5 ns. Batch 9 confirms the tall build also meets the
+default's 2.4 ns (2.203 mm², +4.1% over its own 2.5 ns netlist), so it no longer costs clock. The
+monitor (N2) adds nothing measurable on top (2.101 mm²).
+
+#### Genus batch 9: every design with clock gating
+
+Batch 9 re-synthesised the two baselines with the same clock gating as VersaAccel, at 2.5 ns with
+compute-window VCD power on the same real operands as §7.15. VersaAccel's default + clock gating
+row is batch 7's.
+
+| Design (clock gating) | Cell area | Slack @ 2.5 ns | Energy dense / 90% pruned (pJ/MAC) | Pruning saves | Flops annotated |
+|:--|--:|--:|:--|--:|--:|
+| systolic | 0.917 mm² | 0 | 1.44 / 0.88 (was 1.89 / 1.32) | 39% | 58% |
+| VersaAccel default | 1.946 mm² | 0 | 3.12 / 1.35 (was 4.22 / 2.56) | 57% | 74% |
+| **VersaAccel AMORTISE** | 2.050 mm² | 0 | 3.41 / **0.82** | **76%** | 98% |
+| SIGMA | 1.527 mm² | −36 ps | 9.77 / 4.75 (was 12.78 / 4.96) | 51% | 94% |
+| VersaAccel combined (AMORTISE + N1 + square/tall + N2) | 2.698 mm² | **−185 ps** | 4.84 / 1.07 | 78% | 81% |
+
+- **The comparison is now on one flow.** With clock gating everywhere, VersaAccel's default build
+  costs 2.17× the systolic array's energy per MAC dense (was 2.23×) and 1.53× pruned (was 1.94×).
+- **With the fill amortised, a 90%-pruned layer costs less on VersaAccel than on the systolic
+  array: 0.82 vs 0.88 pJ/MAC (0.93×).** Dense, it is still 2.37×. Skipping and clock gating
+  compound: the pruned operands' skipped steps clock nothing, and AMORTISE packs the remaining
+  work into 133 cycles.
+- **Caveats on that number.**
+  - The test is small: a 32×8×64 GEMM, the same for every design.
+  - Annotation coverage differs between runs. The AMORTISE VCD covers 98% of flops (its extra
+    register arrays are dumped); the systolic one covers 58%. Genus gives unannotated flops a
+    default toggle rate, which here likely overstates the systolic array's register power.
+  - So the 0.93× is a direction, not a margin: VersaAccel reaches the systolic array's pruned
+    energy, rather than beating it by 7%.
+- **SIGMA** stays 3–7× above both.
+- **The combined build misses 2.5 ns by 185 ps** on a clock-gating setup check. The path runs from
+  the shape register through the tile's mask and first/last-step encoders to the tile-end
+  decision, which now drives a clock-gate enable. It is the loop N4 + AMORTISE hit in batch 7, and
+  the same fix applies: a tile never ends on its first entry. Its energy here also includes the
+  monitor's walk over the tiles, which a GEMM this small (K = 8) cannot repay. Its row is
+  therefore provisional: re-run after the fix, on a larger GEMM.
+
+#### Batch 10 fixes (combined build)
+
+The batch 9 report has two failing path families, not one:
+
+1. **Tile end.** It runs from `shape_q` to the clock-gate enables of `g_started`, `g_tail` and
+   `tile_i`/`tile_j` (−185 ps). Fix: the batch 8 rule now covers reshape builds too
+   (`if (GRP || RESHAPE)`), so a tile never ends on its first entry.
+2. **Column-8 operand cut** (−177 ps, 14 of the 20 worst paths). One `split_a` flop drove all 16
+   rows' cut muxes in front of the column-8 multipliers; the buffer tree took ~360 ps. Fix: one
+   copy per row (and per column for `split_b`). `syn_genus.tcl` preserves the copies in
+   reshape/group builds so Genus cannot merge them back.
+
+Cost and checks:
+- **Cycles.** Old against new RTL on the same operands: equal in 70 of 90 cases, +1 cycle per
+  GEMM only when both operands are ≥ 95% zero. The power windows of the batch 9 VCDs are
+  unchanged (153 / 150 cycles).
+- **Correctness.** The full testbench suite passes in 7 builds (default, tall, full reshape,
+  AMORTISE + tall, AMORTISE + reshape, the combined build, group + AMORTISE). 144 random runs on
+  the combined build: 0 failures.
+- **A larger GEMM is not possible.** 32×8×64 already fills both operand buffers (IBUF 256,
+  WBUF 512). Batch 10 instead measures the monitor directly: the same build is also run with the
+  shape the monitor picks forced (`*_fixed` VCDs, no walk). The walk is 19 cycles of 153 (dense)
+  and of 150 (pruned); the monitor picked tall for both.
+
+#### Genus batch 10: the combined build after the fixes
+
+| Combined build, clock gating, 2.5 ns | Batch 9 | Batch 10 |
+|:--|--:|--:|
+| Cell area | 2.698 mm² | 2.596 mm² |
+| Worst slack | −185 ps (tile end) | **−104 ps** (column-8 cut only) |
+| Energy dense, monitor on (pJ/MAC) | 4.84 | 4.72 |
+| Energy 90% pruned, monitor on | 1.07 | 1.02 |
+| Energy dense / pruned, shape fixed (no walk) | — | 4.86 / 0.96 |
+| Flops annotated | 81% | 81% |
+
+- **The tile-end fix worked.** No control path is left in the 20 worst; all 20 run from
+  `split_a_reg[0]` into the column-8 multipliers.
+- **The split fix did not reach the netlist.** Genus refuses `preserve` on unmapped instances
+  (TUI-210, 16 times) and merged the 16 copies back into `split_a_reg[0]`; the fanout tree is
+  still ~280 ps. `syn_genus.tcl` now turns equivalent-flop merging off for builds that cut the
+  array and prints a `SPLITCHECK` copy count after synthesis. Batch 11 re-runs the same RTL.
+- **The monitor's own energy is within the estimate's resolution.** With the shape forced, the
+  pruned run is 6% cheaper (0.96 vs 1.02) but the dense run is 3% dearer (4.86 vs 4.72), on the
+  same data and the same shape. Call it ≤ ~6%.
+- **On this GEMM the combined build costs more energy than AMORTISE alone** (pruned 1.02 vs 0.82
+  pJ/MAC, 1.16× the systolic array; dense 4.72, 3.28×). Its extra mechanisms pay in cycles and
+  load traffic (tall 1.40× on pruned BERT, N1 −15.6% load), not in compute energy at K = 8.
+  The energy rows of the combined build are therefore not the headline; AMORTISE's are.
+
+#### Genus batch 11: flop merging off
+
+| Combined build, clock gating, 2.5 ns | Batch 10 | Batch 11 |
+|:--|--:|--:|
+| `split_a` copies in the netlist | 1 | **16** |
+| Cell area | 2.596 mm² | 2.591 mm² |
+| Worst slack | −104 ps | **−5 ps** |
+| Failing paths / total negative slack | — | 421 / −1.16 ns |
+| Energy dense / 90% pruned, monitor on (pJ/MAC) | 4.72 / 1.02 | 4.68 / 1.02 |
+| Energy dense / pruned, shape fixed | 4.86 / 0.96 | 4.82 / 0.96 |
+| Flops annotated | 81% | 80% |
+
+- **The split copies survive.** With `optimize_merge_flops false` all 16 `split_a_reg[*]` are in
+  the netlist. The cut select now reaches the multiplier inputs in ~224 ps (was ~280 ps).
+  The `SPLITCHECK` line reports 16. (The `slack=see_timing.rpt` in `SUMMARY.txt` is a separate
+  bug: `get_db timing_paths -max` is not a legal option in this Genus. It is fixed in the script.)
+- **What is left is the MAC path.** The 20 worst paths are evenly spread over the array and
+  split between `split_a_reg[r]` → column-8 multiplier and ordinary `b_out` → multiplier
+  → accumulator paths, all at −5 ps. The design closes at ~2.505 ns (≈ 399 MHz against
+  400 MHz). That is a 0.2% miss, small enough that physical design or a slightly faster
+  corner would absorb it, but it is not a clean meet at 2.5 ns.
+- **Energy is unchanged** within 1% of batch 10, so the batch 10 conclusions stand: the
+  monitor costs ≤ ~6%, and AMORTISE (0.82 pJ/MAC pruned) remains the energy headline;
+  the combined build is 1.16× the systolic array pruned and 3.25× dense.
+
 ---
 
 ## 8. Idea 4 — Speculative configuration
@@ -2708,7 +3474,7 @@ Note the headline figures shifted once the N:M discount was disabled: vs Selecti
 | 18 | VersaAccel vs SIGMA area/power | **Measured (Rev 21, §7.15)** — at 2.5 ns VersaAccel is 1.20× SIGMA's area (1.867 vs 1.551 mm²; SIGMA misses by 23 ps) and 8% faster (430 vs 395 MHz). Compute-phase energy 4.20 vs 12.78 pJ/MAC dense, 2.54 vs 4.96 pruned (SIGMA's test is small, so its figure is pessimistic); systolic 1.89 / 1.32 |
 | 19 | Zero-skipping pays less on larger arrays; with §5.1 this leaves a 16×16–32×32 window | **New (Rev 17)** — realisable saving falls monotonically with tile height on every sparse workload (ResNet-50 37.0% → 19.2% → 9.2%, pruned BERT 66.1% → 23.6% → 2.7% at 4/16/64), while runtime selection is irrelevant below 16×16 (§2.7). Confirmed at 200 inputs on two samples, within 0.6 pts (B14) |
 | 20 | A compile-time channel reordering raises the skip saving on pruned networks at zero cost | **New (Rev 17), verified exact, 200 inputs × 2 samples** — ResNet gain +7.47 ± 0.31 / +7.50 ± 0.22 per held-out image, positive on all 200 (min +6.4) (B14); +7.4 pts on ResNet-50 pruned90 (30.0% → 37.5%), +5.6 on BERT pruned90 (23.6% → 29.2%) at 16×16, 86% / 73% of the unconstrained bound; largest at 16–32. Rewritten networks re-run with outputs unchanged (≤1.3×10⁻⁵). No gain on dense or 2:4. **RTL-measured (B13):** on 48 real slices the accounting matches the RTL exactly (fixed +19 offset since Rev 20, +15 before; equal savings in every case), 245,760 outputs correct; measured gain +4.7 (ResNet) and +6.1 pts (BERT) at K ≤ 16 (§2.8; +4.8 / +6.2 on the Rev 19 RTL) |
-| 22 | Per-layer tile shape chosen by sparsity structure | **New (Rev 17), built in RTL (B15), hardware cost unmeasured** — on the RTL's own square / 8×32 / 32×8 array at full layer size: pruned BERT 1.40× (TALL; the wrong orientation is 0.85×), pruned ResNet 1.15× (1.50× / 1.28× regrouped), exact on the RTL; orientation is not decidable from dimensions. Idealised five-shape study: at 256 PEs: 1.97× on pruned BERT, 1.21× on pruned ResNet-50 over fixed 16×16 (2.06× / 1.31× with regrouping), against 1.00× / 0.99× for shape-by-dimension-fit alone; ≤ 40 operands/cycle: 1.36× / 1.09×. RTL at all five shapes = accounting + (NC − 1), 0 errors. Reshaping cost (B15) open. **With the fill amortised (B10, §7.13)** the RTL's tall-tile gain on real slices is 1.26× (BERT) / 1.12× (ResNet), down from 1.37× / 1.26×: part of the per-tile-fill gain was the shorter fill. **Prior art (§2.10):** SPOTS (TACO 2022) already uses a tall array to skip zero activation rows, so the mechanism is credited to it; the new part is the per-layer, bidirectional, structure-driven choice and its quantification **Restated (Rev 21, §7.15, Genus batch 5):** the three-shape array costs +42.7–57.4% area and cannot meet 2.8 ns — a net loss everywhere. A square + tall array costs +20.6% and ~8% of clock; per area it gains 1.16× on pruned BERT (1.07× at its own clock) and loses on pruned ResNet (0.93×). **Claim: orientation chosen by sparsity structure is worth up to 1.40× (performance); a square + tall array is worth building only for weight-pruned Transformers.** |
+| 22 | Per-layer tile shape chosen by sparsity structure | **New (Rev 17), built in RTL (B15), hardware cost unmeasured** — on the RTL's own square / 8×32 / 32×8 array at full layer size: pruned BERT 1.40× (TALL; the wrong orientation is 0.85×), pruned ResNet 1.15× (1.50× / 1.28× regrouped), exact on the RTL; orientation is not decidable from dimensions. Idealised five-shape study: at 256 PEs: 1.97× on pruned BERT, 1.21× on pruned ResNet-50 over fixed 16×16 (2.06× / 1.31× with regrouping), against 1.00× / 0.99× for shape-by-dimension-fit alone; ≤ 40 operands/cycle: 1.36× / 1.09×. RTL at all five shapes = accounting + (NC − 1), 0 errors. Reshaping cost (B15) open. **With the fill amortised (B10, §7.13)** the RTL's tall-tile gain on real slices is 1.26× (BERT) / 1.12× (ResNet), down from 1.37× / 1.26×: part of the per-tile-fill gain was the shorter fill. **Prior art (§2.10):** SPOTS (TACO 2022) already uses a tall array to skip zero activation rows, so the mechanism is credited to it; the new part is the per-layer, bidirectional, structure-driven choice and its quantification **Restated (Rev 21, §7.15, Genus batch 5):** the three-shape array costs +42.7–57.4% area and cannot meet 2.8 ns — a net loss everywhere. A square + tall array costs +20.6% and ~8% of clock; per area it gains 1.16× on pruned BERT (1.07× at its own clock) and loses on pruned ResNet (0.93×). **Claim: orientation chosen by sparsity structure is worth up to 1.40× (performance); a square + tall array is worth building only for weight-pruned Transformers.** **Restated (Rev 22, §7.16, Genus batch 8):** square + tall now meets 2.5 ns at +12.9% area; per area at 2.5 ns 1.24× on pruned BERT, 0.99× on pruned ResNet; the structure monitor (N2) picks the shape exactly at no measurable extra area. |
 | 23 | The per-tile skew fill, not the dataflow, caps the skip saving; operand load can be hidden | **New (Rev 18), RTL-built and verified (B10, B12)** — fill paid once per GEMM: skip saving on real pruned slices 11.2% → 24.3% (ResNet-50), 12.2% → 25.2% (BERT) at 16×16 on the Rev 20 RTL (24.8% / 25.7% before its 4-cycle feed pipeline), skip-on compute ~2× faster; activations streamed through a two-tile-row ring: 1.33× end to end on ResNet, within 1.6% of the load (1.5% before Rev 20). 13,215 suite checks + 3.7M element checks, 0 errors; cycles = exact model + constant. **Synthesis (§7.15): +4.5% area for B10, +2.6% for B12, both meet 2.5 ns.** Implication: the cost model's `Costcomp + Costmem` is the resident design; a streamed one is ≈ max (§7.13) |
 | 24 | The findings transfer to two more model families | **New (Rev 18), B9; Rev 19 model** — MobileNetV2: selection 1.123× mean (pruned 1.10–1.20×, dense 1.000×; 1.147× as published), ReLU6 k-slices 12.6–182× i.i.d.; OPT-125m: 1.000× (homogeneous, like BERT), yet 27–55% realisable skip saving from its ReLU `fc2` alone. Not in the §3–§6 headline set (§2.11) |
 | 21 | Runtime regrouping of activation rows | **Negative (Rev 17)** — ~+3 pts at best with a per-input greedy search; natural spatial order is already well grouped (shuffling loses 4–5 pts), and a calibrated fixed order is worse than natural (§2.8) |
@@ -2754,7 +3520,7 @@ Note the headline figures shifted once the N:M discount was disabled: vs Selecti
 >    their zeros share tiles, under residual-stream and attention-head constraints, raises the
 >    skip saving on pruned ResNet-50 and BERT by about a quarter (+7.4 and +5.6 pts at 16×16),
 >    verified to leave network outputs unchanged (§2.8). Reordering weights to cut systolic
->    cycles along the reduction dimension, to trim the skew fill, is the group's own prior work
+>    cycles along the reduction dimension, to trim the skew fill, is prior work
 >    (ISQED 2026), and block-zero reordering is known (GMR, VARA). The contribution is the
 >    output-channel, zero-hardware, k-slice, cross-layer-exact version (§2.10).
 > 10. **Sparsity-structure-driven tile shape** (Rev 17): at fixed PE count, choosing each layer's
@@ -2908,7 +3674,7 @@ Nothing in this row exists in the repo today — no `.tex`, no `.bib`, no figure
 
 | # | Task | Notes | Weight |
 |:-:|:--|:--|:--|
-| **L1** | **Repository access.** This working copy cannot push to `Satyam137/AdaptAccel-Project` — the account in use lacks write access, and work is currently transferred by `git bundle`. Resolve before the artifact is referenced from a paper. | | **[BLOCKS]** |
+| **L1** | **Repository access.** This working copy cannot push to the private working repository — the account in use lacks write access, and work is currently transferred by `git bundle`. Resolve before the artifact is referenced from a paper. | | **[BLOCKS]** |
 | **L2** | Authorship, author order and affiliations. | | **[BLOCKS]** |
 | **L3** | Dataset and model licensing/citation: Imagenette, GLUE/SST-2, `bert-base-uncased`, ResNet-50 `IMAGENET1K_V2`. Cite each; confirm redistribution terms before shipping traces (R6). | | **[BLOCKS]** |
 | **L4** | Double-blind anonymisation of the repo link if the venue requires it. | C7 | **[STRENGTHENS]** |
