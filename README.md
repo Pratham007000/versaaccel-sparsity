@@ -7,6 +7,27 @@ Every number here is regenerated from code in this repository (see *Reproducing*
 record of each one, with its source file and command, is
 **[`PROJECT_REPORT.md`](PROJECT_REPORT.md)**.
 
+## Artifact for "Point the Narrow Edge at the Zeros" (VLSI TSA 2027 submission)
+
+Where each result in the paper comes from. `bash run_all.sh` regenerates everything;
+`python experiments/audit_report_numbers.py` checks every derived number against its source CSV.
+
+| Paper | Script | Result file(s) |
+|:--|:--|:--|
+| Table I, Fig. 2 (policies, per-layer speedup) | `experiments/tile_shape_policies.py`, `paper/make_figures.py` | `results/tile_shape_policies.csv`, `results/tile_shape_policy_totals.csv` |
+| Table I, oBERT row | `experiments/tile_shape_obert.py` | `results/tile_shape_obert.csv` |
+| Table I, TinyLlama rows; channel regrouping | `experiments/llm_tile_shape.py`, `experiments/llm_regroup.py` | `results/llm_*.csv` |
+| Sensitivity (array size, sparsity, bandwidth) | `experiments/tile_shape_sens.py`, `experiments/tile_shape_bandwidth.py` | `results/tile_shape_sens.csv`, `results/tile_shape_bandwidth.csv` |
+| Fig. 1 | `paper/make_figures.py` | `paper/fig_skip.pdf` |
+| RTL (fixed, square + tall, bidirectional) | `idea2_veriflex/rtl/versaaccel_rtl/versaaccel_top.sv` | — |
+| RTL vs cycle accounting | `experiments/reshape_rtl.py`, `experiments/amortise_rtl.py`, `experiments/tile_shape_rtl.py` | `results/reshape_rtl.csv`, `results/reshape_tall_rtl.csv`, `results/amortise_rtl.csv` |
+| Table II, Rules 1–3, energy (Cadence Genus, 45 nm) | `syn/genus/run_genus.sh`, `syn/genus/syn_genus.tcl`, parsed by `experiments/genus_batch12.py` | `results/genus_batch1[2-6]_*.csv` |
+
+The index fix of Rule 3 (modulo by the shape's span replaced by a bit mask) is in
+`versaaccel_top.sv` (`mask_r`, `mask_c`); its synthesis results are batches 15 and 16
+(`PROJECT_REPORT.md` §2.9i). The rest of this README describes the wider study this
+artifact is part of.
+
 It asks when switching dataflow per layer is worth building, and finds that the answer is set
 less by *how many* zeros a workload has than by *where they are* relative to the array's tile
 edges.
