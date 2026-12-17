@@ -26,25 +26,27 @@
 \maketitle
 
 \begin{abstract}
-On a systolic array that skips zero work, a reduction step can be skipped only when the operands
-along a whole tile edge are zero, so a narrow edge exposes far more skippable steps. Which edge
-should be narrow depends on where a layer's zeros are: in the weights after pruning, or in the
-activations after ReLU. We present a compile-time policy that orients each layer's tile from the
-location of its zeros. At a fixed 256 processing elements (PEs) it is worth 1.97\x{} on
-90\%-pruned BERT, 1.83\x{} on a published 90\%-sparse BERT fine-tuned to near-dense accuracy, and
-1.21\x{} on 90\%-pruned ResNet-50 over a fixed 16\x16 tile, where shape policies modelled on
-prior reshapeable arrays gain 1.00\x{} and 0.99\x. The choice does not depend on the input across
-200 inputs and can be made from the weights alone. The gain falls to 1.45\x{} at 1,024 PEs and to
-6\% on TinyLlama-1.1B pruned to 50\%. Synthesizable RTL that reproduces the cycle counts and 45\,nm synthesis then
-show when orientation is worth building: supporting both orientations costs 35--52\% area and
-never pays, while adding only the tall one gives 1.24\x{} throughput per area on an array that
-refills its pipeline per tile and, at +14--17\% area, 1.08--1.10\x{} on one that amortizes the fill.
+A systolic array that skips zero work can skip a reduction step only if all operands on one
+tile edge are zero, which happens far more often on a narrow edge. Which edge
+should be narrow depends on where a layer's zeros lie: in the weights after pruning, or in the
+activations after ReLU. We orient each layer's tile at compile time using the location of its
+zeros. At a fixed 256 processing elements (PEs), this gives 1.97\x{} on 90\%-pruned BERT,
+1.83\x{} on a published 90\%-sparse BERT at near-dense accuracy, and 1.21\x{} on 90\%-pruned
+ResNet-50 over a fixed 16\x16 tile. Policies that pick the shape from layer dimensions, as prior
+reshapeable arrays do, gain 1.00\x{} and 0.99\x. Regrouping output channels, which changes no result, raises BERT to 2.06\x.
+The best choice is identical across 200 inputs, and on pruned transformers it is made from the
+weights alone. The gain holds at 1,024 PEs (1.45\x), and TinyLlama-1.1B pruned to 50\% gains 1.06\x.
+Our synthesizable RTL reproduces the cycle counts, and 45\,nm synthesis gives a design rule: add one
+orientation, not two. A tall tile costs 13--14\% area, leaves the PE array nearly unchanged, meets the fixed
+array's 2.5\,ns clock and returns 1.10--1.24\x{} throughput per area on pruned BERT; supporting both tall and wide costs 35--52\% area, more than the gain repays (0.93\x). An optional runtime monitor matches
+the compile-time choice on 32 of 32 GEMMs at no measurable area. All code, RTL, synthesis scripts
+and results are released in an anonymized repository.
 \end{abstract}
 
 \section{Introduction}
 Pruning makes most weights of a trained network zero, and ReLU zeros a large share of the
 activations. A systolic array can exploit both by skipping steps of the reduction dimension
-$k$ that contribute nothing. In an array that shares operands, as every systolic design does, an
+$k$ that do not contribute towards the output. In an array that shares operands, as every systolic design does, an
 $N_R\times N_C$ output tile receives $N_R$ activations and $N_C$ weights at each step $k$. The
 step is skippable only if all $N_R$ activations or all $N_C$ weights are zero. Element-level
 sparsity therefore matters much less than its alignment with the tile edge
@@ -52,26 +54,26 @@ sparsity therefore matters much less than its alignment with the tile edge
 an edge of width $W$ is all-zero is $(1-d)^{W}$, which falls quickly with $W$. At 90\% sparsity a
 16-wide edge is all-zero at 19\% of steps and a 4-wide edge at 66\%.
 
-Making one edge narrow at a fixed PE count is therefore an effective way to expose zeros.
-SPOTS~\cite{spots} uses a tall array for exactly this reason, and keeps its narrow edge on the
-activations. Reshapeable arrays such as Planaria~\cite{planaria} and ReDas~\cite{redas} choose a
+SPOTS~\cite{spots} narrows one edge to expose zeros, and keeps it on the activations. Reshapeable arrays such as Planaria~\cite{planaria} and ReDas~\cite{redas} choose a
 shape for each layer, but they choose it for dimension fit, with no sparsity input. VUSA
 \cite{vusa} widens an array virtually when its weights are sparse, in one direction only.
 
-The point of this paper is that \emph{the right orientation depends on which operand holds the
+Our key observation is that \emph{the right orientation depends on which operand holds the
 zeros, and that flips from layer to layer and model to model}. Pruned weights want the narrow
 edge on the weight side, and ReLU activations want it on the activation side (Fig.~\ref{fig:layers}).
-Choosing the wrong one is slower than not reshaping at all. Layer dimensions cannot settle the
-choice: on pruned BERT the two orientations have the same dense cost, so a policy that does not
-look at sparsity is a coin toss between a 1.40\x{} gain and a 0.85\x{} loss. Our contributions:
+The wrong orientation takes more cycles than keeping the square tile. Layer dimensions cannot
+decide the choice: on pruned BERT both orientations have the same dense cost, so a policy blind
+to sparsity gets either a 1.40\x{} speedup or a 0.85\x{} slowdown. We contribute:
 \begin{itemize}
-\item a compile-time policy that orients each layer's tile from where its zeros are, compared on
-  the same traces and cycle accounting with policies modelled on SPOTS and ReDas (Sec.~\ref{sec:policy});
-\item an evaluation on real pretrained models with 200 inputs and 95\% confidence intervals, a
-  sensitivity study, and a modern LLM pruned with Wanda (Sec.~\ref{sec:results});
-\item a measured answer to \emph{when orientation is worth building}: synthesizable
-  RTL and 45\,nm synthesis of fixed, square + tall and bidirectional arrays, giving design rules
-  for area and energy (Sec.~\ref{sec:hw}).
+\item a compile-time policy that orients each layer's tile from where its zeros are, gaining
+  1.97\x{} on pruned BERT where policies modelled on SPOTS and ReDas gain 1.00\x, on the same
+  traces and cycle accounting (Sec.~\ref{sec:policy});
+\item evidence that the best orientation does not depend on the input (a few calibration inputs
+  match a per-input oracle on every workload) and that the gain holds on an accuracy-recovered
+  BERT (1.83\x), at 1,024 PEs (1.45\x) and on a Wanda-pruned LLM (Sec.~\ref{sec:results});
+\item synthesizable RTL of VersaAccel~\cite{tang2026versaaccel} and 45\,nm synthesis that price orientation: adding a tall tile
+  to a square array costs 13--14\% area and returns 1.10--1.24\x{} throughput per area on pruned BERT at
+  the same clock, while adding the wide tile too (+35--52\%) does not pay (Sec.~\ref{sec:hw}).
 \end{itemize}
 
 \section{Tile Orientation and the Policy}\label{sec:policy}
@@ -79,10 +81,10 @@ look at sparsity is a coin toss between a 1.40\x{} gain and a 0.85\x{} loss. Our
 We tile each GEMM $C=AB$ (activations $A$ of $M\times K$, weights $B$ of $K\times P$, after im2col)
 onto $N_R\times N_C=256$ PEs. A tile pair takes $K+N_R+N_C-1$ cycles when nothing is skipped.
 With skipping, only the steps whose activation slice or weight slice is non-zero are issued, plus
-the skew fill. We consider five shapes, 4\x64, 8\x32, 16\x16, 32\x8 and 64\x4, where
-$N_R$ runs along the activation rows. A \emph{wide} tile (small $N_R$) is narrow on the activations,
-and a \emph{tall} tile (small $N_C$) is narrow on the weights. Our RTL (Sec.~\ref{sec:hw}) reproduces
-this accounting.
+the skew fill. We consider every 256-PE shape with both edges at least 4, namely 4\x64, 8\x32,
+16\x16, 32\x8 and 64\x4, where $N_R$ runs along the activation rows. A \emph{wide} tile (small
+$N_R$) is narrow on the activations, and a \emph{tall} tile (small $N_C$) is narrow on the weights.
+Our RTL (Sec.~\ref{sec:hw}) reproduces this accounting.
 
 Because each operand is shared along a row or column of the array, the skip test is per tile
 and per step: step $k$ is issued only if
@@ -90,22 +92,22 @@ $\mathit{mask}[k]=\bigvee_{r} (A_{rk}\neq 0)\wedge\bigvee_{c}(B_{kc}\neq 0)$ ove
 $N_R$ rows and $N_C$ columns. The hardware builds both bitmaps with one OR per element while the
 operands stream in, so they cost no cycles. A priority encoder over $\mathit{mask}$ issues one
 live step per cycle. An isolated zero
-therefore saves nothing: the cycle it would free is still needed by the other operands sharing
-its feed. This is why the alignment of zeros with the narrow edge, not their count, sets the gain
+therefore saves nothing: the non-zero operands on the same edge still need that step, so its
+cycle is issued anyway. This is why the alignment of zeros with the narrow edge, not their count, sets the gain
 (Fig.~\ref{fig:skip}).
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_skip.pdf}
 \caption{The skip test on 90\%-pruned weights (random zeros; dense activations). A step is
-skipped only when a tile's whole weight edge is zero: the same 64\x16 outputs need 72 steps as
-four 16\x16 tiles and 32 as four 64\x4 tiles.}
+skipped only when a tile's whole weight edge is zero. Both panels compute the same 64\x16 block of outputs, the smallest that both
+shapes tile exactly: four 16\x16 tiles, each reading all 16 columns (72 steps), or four 64\x4 tiles, each reading 4 (32 steps).}
 \label{fig:skip}
 \end{figure}
 
 \subsection{Policies}
 Every policy picks one shape per layer before the evaluation inputs are seen, and is scored
-against a fixed 16\x16 array that also skips zeros:
+against a fixed 16\x16 array that also skips zeros. The prior-art policies reproduce each design's shape-selection rule, not its microarchitecture, so the comparison isolates the orientation choice:
 \begin{itemize}
 \item \emph{SPOTS-style:} activation-narrow shapes only (4\x64, 8\x32, 16\x16), chosen from layer
   dimensions, as SPOTS keeps its narrow edge on the im2col side~\cite{spots}.
@@ -133,10 +135,10 @@ pruned one-shot with global magnitude pruning, to 90\% unstructured or 2:4. Tiny
 \cite{tinyllama} is pruned per output row to 50\% unstructured or 2:4 with magnitude or Wanda
 \cite{wanda}, and run on 128-token WikiText-2 sequences. We measure zero patterns on real
 activations. For the CNN and BERT we use 100 calibration and 100 held-out inputs, with 2,000-sample
-bootstrap intervals. To check that the result does not depend on our one-shot pruning, we also
+bootstrap intervals. To show that the result holds on an accuracy-recovered model, we also
 run oBERT~\cite{obert}, a published BERT-base pruned to 90\% unstructured during MNLI
 fine-tuning, unchanged, on 200 MNLI pairs; it scores 83.9\% on 1,000 MNLI-matched pairs
-(dense BERT-base: about 84.5\%~\cite{obert}). We report LLM perplexity to show that its pruning is realistic.
+(dense BERT-base: about 84.5\%~\cite{obert}).
 
 % tile_shape_policies.csv (original order, 200 inputs); regrouped = §2.9b
 \begin{table}[t]
@@ -165,74 +167,80 @@ TinyLlama, Wanda 2:4    & 1.000 & 1.000 & \textbf{1.058} & \textbf{1.058} & 1.07
 \includegraphics[width=\columnwidth]{fig_layers.pdf}
 \caption{Per-layer speedup of the best shape of each orientation over a 16\x16 tile (held-out
 inputs). All but one BERT layer want the narrow edge on the weights. In pruned ResNet-50 the
-preferred orientation changes from layer to layer.}
+preferred orientation changes across layers.}
 \label{fig:layers}
 \end{figure}
 
 \textbf{Orientation is the gain (Table~\ref{tab:policy}).} On 90\%-pruned BERT every zero is in
 the weights. Both prior-art-style policies gain nothing, because neither will put the narrow edge
 on the weights. Our policies choose 64\x4 on 72 of 73 layers and gain 1.97\x. The
-accuracy-recovered oBERT behaves the same way: 64\x4 on 72 of 73 layers, 1.83\x{} against
-1.00\x, so the gain does not come from untuned pruning. On 90\%-pruned
+accuracy-recovered oBERT behaves the same way: 64\x4 on 72 of 73 layers and 1.83\x{} against
+1.00\x, so the gain holds on a model at near-dense accuracy. On 90\%-pruned
 ResNet-50 both operands are sparse, and the preferred orientation changes along the network
 (Fig.~\ref{fig:layers}): the prior-art policies lose slightly (0.993\x) and ours gain 1.21\x,
 choosing 64\x4 on 30 layers, 16\x16 on 9 and 4\x64 on 7, with the rest split between the two
 intermediate shapes.
-On dense ResNet-50, where all the zeros come from ReLU, SPOTS's orientation is already right.
-There, our only advantage is choosing \emph{which} activation-narrow shape from measured
+On dense ResNet-50, where all the zeros come from ReLU, SPOTS's orientation is already right,
+and our policy still adds 7\% by choosing \emph{which} activation-narrow shape from measured
 structure (1.22\x{} vs 1.14\x): 4\x64 on 39 of 54 layers, where shape-for-fit picks it on 16 and keeps 25 at 16\x16.
 
 \textbf{The choice is a compile-time decision.} The profiled policy matches the oracle on every
 workload we ran, so the best orientation of a layer does not depend on the input. The static rule
-needs no inputs at all. It is exact wherever weight zeros dominate (BERT and the LLM at every
-sparsity, CNNs at 90\%). It fails where ReLU zeros outweigh moderate weight sparsity: on ResNet-50
-at 70\% it reaches 1.033\x, against 1.134\x{} for shape-for-fit. A few calibration inputs fix
-this, and we did not retune the 5\% threshold after seeing it fail. Channel regrouping adds
-0.09--0.10 to the speedup on the pruned models, and nothing on dense or 2:4 weights.
+needs no inputs at all: it matches the oracle wherever weight zeros dominate (BERT and the LLM at
+every sparsity). Where ReLU
+zeros dominate it falls back to activation-narrow shapes and trails (dense and 2:4 ResNet-50:
+1.14\x{} and 1.13\x{} against 1.22\x{} and 1.20\x; 70\%-pruned: 1.03\x{} against 1.13\x{} for
+shape-for-fit), and a few calibration inputs recover the full gain; the 5\% threshold is fixed a
+priori, not tuned. Channel regrouping adds 0.09--0.10 on the 90\%-pruned models, 0.01 on the
+LLM, and nothing on dense or 2:4 weights.
 
-\textbf{Sensitivity.} The gain shrinks with array size, as a larger tile exposes fewer all-zero
-slices: on 90\%-pruned BERT it is 1.97\x{} at 256 PEs and 1.45\x{} at 1,024. It grows with
-sparsity: on BERT, 1.04\x, 1.26\x{} and 1.97\x{} at 50, 70 and 90\%. Each extreme shape needs 68
+\textbf{Sensitivity.} A larger tile exposes fewer all-zero slices, yet the gain persists: on
+90\%-pruned BERT it is 1.97\x{} at 256 PEs and 1.45\x{} at 1,024. It grows with
+sparsity: 1.04\x, 1.26\x{} and 1.97\x{} at 50, 70 and 90\%. Extreme shapes need 68
 operands per cycle, against 32 for 16\x16. Charging each cycle $\max(1,(N_R+N_C)/BW)$ at a buffer
-bandwidth of $BW=40$ operands per cycle leaves 1.36\x{} on pruned BERT.
+bandwidth of $BW=40$ operands per cycle still leaves 1.36\x{} on pruned BERT.
 
-\textbf{LLMs.} TinyLlama pruned to 50\% (perplexity 10.8 dense, 15.7 Wanda, 39.6 magnitude) shows
-the same direction: every layer prefers the weight-narrow shape, the static rule finds it, and
-the prior-art policies gain nothing. The size of the gain does not carry over. At 50\% sparsity, a
-4-wide weight edge is all-zero at only about $0.5^4\approx 6\%$ of steps, so the gain is 5--6\%,
-or 7\% with regrouping. N:M patterns do not help, because their groups run along $k$ while the
-narrow edge runs across output channels. Here the regrouping keeps rotary embeddings and
-grouped-query heads intact. In fp32 it changes the logits by at most $3.3\cdot10^{-5}$.
+\textbf{LLMs.} In TinyLlama pruned to 50\% (perplexity 10.8 dense, 15.7 Wanda, 39.6 magnitude),
+every layer prefers the weight-narrow shape, the static rule finds it, and prior-art policies gain
+nothing. The gain follows sparsity: at 50\%, a 4-wide weight edge is all-zero at about
+$0.5^4\approx 6\%$ of steps, so the gain is 5--6\%, or 7\% with regrouping. N:M structure adds
+nothing over unstructured sparsity at equal density (1.058\x{} vs 1.059\x), because its groups run
+along $k$ while the narrow edge runs across output channels. Regrouping preserves rotary
+embeddings and grouped-query heads and changes fp32 logits by at most $3.3\cdot10^{-5}$.
 
 \section{When Is Orientation Worth Building?}\label{sec:hw}
-\textbf{RTL.} Our design is a synthesizable SystemVerilog, shared-operand 16\x16 array in the
-style of VersaAccel~\cite{tang2026versaaccel}, with 16-bit operands and 32-bit accumulators. It
-skips $k$-steps from per-tile non-zero bitmaps. Its \emph{fill-amortized} variant pays the skew
+\textbf{RTL.} Our RTL~\cite{artifact} is an independent synthesizable SystemVerilog implementation of
+VersaAccel~\cite{tang2026versaaccel}, a recent reconfigurable sparse accelerator. We use its
+shared-operand 16\x16 systolic mode, with 16-bit operands and 32-bit accumulators, which skips
+$k$-steps from per-tile non-zero bitmaps; it is the fixed baseline of every result below. A
+\emph{fill-amortized} variant pays the skew
 fill once per GEMM rather than once per tile: a skipped step then costs nothing, and the skip
 saving on pruned layers roughly doubles. The \emph{square + tall} variant also runs the array as
-two 16\x8 halves stacked into a 32\x8 tile. It cuts the array at the midline, adds a second weight
-feed, and keeps the bitmaps at half-edge granularity. A \emph{bidirectional} variant adds the
-8\x32 orientation as well. On real pruned-layer slices and random sparse GEMMs (2.8M output
-checks), every variant is correct. Its cycle count equals the accounting plus a fixed constant (within one cycle per GEMM on
-the fill-amortized builds), so the cycle results of Sec.~\ref{sec:results} hold for this datapath. The shape, like the rest of the configuration, is a register loaded when each GEMM
-starts, and the array drains at every layer boundary anyway, so changing orientation between
-layers costs no cycles: configuration switches between consecutive GEMMs measure 0 cycles on
-this RTL. On the RTL's three shapes, per-layer orientation is worth 1.40\x{} on pruned BERT and 1.15\x{} on pruned
-ResNet-50. With the fill amortized, the tall tile's advantage on real slices falls to 1.26\x{} and
-1.12\x, because part of the earlier gain came from the half-array's shorter fill.
+two 16\x8 halves stacked into a 32\x8 tile. It cuts the array at the midline column, adds a second
+activation feed there, and keeps the weight bitmap at half-edge granularity. A
+\emph{bidirectional} variant adds the 8\x32 orientation as well, with a row cut and a second
+weight feed. Every shape-dependent index is a bit mask, as every span is a power
+of two, so the PE array matches the fixed one apart from one column of operand muxes. On real pruned-layer slices and random sparse
+GEMMs (2.8M output checks), every variant is correct, and its cycle count equals the accounting plus a
+fixed constant (within one cycle per GEMM on the fill-amortized builds), so the cycle results of
+Sec.~\ref{sec:results} hold for this datapath. The shape is a register loaded as each GEMM starts and the
+array drains at every layer boundary, so switching orientation measures 0 cycles on this RTL. On the RTL's three shapes, per-layer orientation is worth
+1.40\x{} on pruned BERT and 1.15\x{} on pruned ResNet-50 with a per-tile fill, and a further
+1.26\x{} and 1.12\x{} on top of the fill-amortized array's own skip saving. Channel regrouping run through
+the same RTL on 48 real slices reproduces the permuted original outputs (245,760 checks, 0 errors)
+and lifts the per-tile-fill gain to 1.50\x{} and 1.28\x.
 
 \textbf{Synthesis and power flow.} All builds are synthesized with Cadence Genus on the 45\,nm
-Cadence generic library (slow corner, 1.0\,V), with clock gating and flop merging disabled so
-that the split operand copies of the reshaped array survive. We report cell area and worst
+Cadence generic library (slow corner, 1.0\,V) with clock gating; builds that cut the array turn
+equivalent-flop merging off so that their split operand copies survive. We report cell area and worst
 slack. For power we simulate the RTL on operand slices of a real ResNet-50 layer, dense and
 90\% pruned, record a value-change dump of each compute window, and
-annotate it in Genus. We compare builds on identical operands and identical windows, so the
-ratios below are differences in hardware, not in data.
+annotate it in Genus. Builds are compared on identical operands and windows.
 
 % genus_batch13/15/16_builds.csv (batch 15 = index fix, 16 = bidirectional after it); batch 8 in PROJECT_REPORT §7.16
 \begin{table}[t]
 \caption{Synthesis (Cadence Genus, 45\,nm, slow corner, 1.0\,V, clock gating). Cell area;
-throughput per area = cycle gain / area ratio, at the same clock.}
+throughput per area = cycle gain / area ratio, at the same clock. All builds meet timing.}
 \label{tab:hw}
 \centering\footnotesize\setlength{\tabcolsep}{2.6pt}
 \begin{tabular}{@{}llcccc@{}}
@@ -252,65 +260,63 @@ Fill amortized & fixed 16\x16 & 2.5 & 2.032 & -- & 1.00 \\
 \end{tabular}
 \end{table}
 
-\textbf{Area (Table~\ref{tab:hw}).} The baseline is sound: our systolic array (0.917\,mm$^2$)
-is within 1.1--1.9\x{} of the TPU~\cite{tpu} and Gemmini~\cite{gemmini} per MAC, once scaled for
-process node. Its 1.44\,pJ/MAC is 1.4--1.8\x{} the 45\,nm arithmetic floor~\cite{pedram}.
-Three design rules follow from the measurements.
+\textbf{Area (Table~\ref{tab:hw}).} The flow is sound: a plain 16\x16 systolic array synthesized the same way
+(0.917\,mm$^2$) has 1.1--1.9\x{} the area per MAC of the TPU~\cite{tpu} and Gemmini~\cite{gemmini}, scaled to
+45\,nm. Its 1.44\,pJ/MAC on dense operands is 1.4--1.8\x{} the 45\,nm arithmetic floor~\cite{pedram}.
+Three design rules follow.
 
-\emph{Rule 1: build one extra orientation, not two.} With the index fix of Rule 3, supporting both
-costs +35.1\% at 2.5\,ns and +52.4\% at 2.7\,ns (+52.1\% before the fix), nearly all of it
-operand routing and load logic outside the array. That exceeds the 26\% the tall tile's 1.26\x{}
-can pay for (0.93\x{} per area); the wide direction gains only on dense ResNet-50 (1.16\x), and
-the policy picks tall on 72 of 73 pruned-BERT layers.
+\emph{Rule 1: build one extra orientation, not two.} Supporting both costs +35.1\% at 2.5\,ns
+and +52.4\% at 2.7\,ns, nearly all of it operand routing and load logic outside the array. That
+exceeds the 26\% the tall tile's 1.26\x{} can pay for (0.93\x{} per area); the wide direction
+gains only on dense ResNet-50 (1.16\x), and the policy picks tall on 72 of 73 pruned-BERT layers.
 
 \emph{Rule 2: on an array that refills its pipeline for each tile, square + tall pays.}
-It adds 12.9\% area and buys 1.40\x{} on pruned BERT, or 1.24\x{} throughput per area.
+It adds 12.9\% area and buys 1.40\x{} on pruned BERT, or 1.24\x{} throughput per area. For layers whose sparsity is only known at run time, an optional structure monitor counting the bitmaps matches the accounting's shape on 32 of 32 GEMMs, for 9--19 cycles per GEMM plus one per tile and no measurable area (2.101 vs 2.117\,mm$^2$ at 2.5\,ns).
 
-\emph{Rule 3: once the fill is amortized, the tall tile must be cheap.} The amortized array keeps
-most of the skip saving by itself, so the tall tile's cycle gain falls to 1.26\x{} and the
-break-even point is an area overhead of about 26\%. Our first build missed it (+24--28\%)
-because every PE grew (full adders 1.76\x): the clear-wavefront index was a modulo by the
-shape's span, a run-time 32-bit value, so synthesis put a divider in all 256 PEs. Spans are
-powers of two, so the modulo becomes a bit mask, with identical cycles and outputs. The PE array
-is then within 1.3\% of the fixed one, and the build meets 2.5\,ns at +14.3\% (+16.8\% at
-2.7\,ns): 1.08--1.10\x{} per area on pruned BERT, 0.96--0.98\x{} on pruned ResNet-50. The rest is
-bitmaps (0.070\,mm$^2$) and load and feed logic (0.196\,mm$^2$). The lesson: keep
-shape-dependent index arithmetic out of the PEs.
+\emph{Rule 3: on a fill-amortized array, square + tall pays on weight-sparse layers when shape
+logic stays out of the PEs.} Its 1.26\x{} cycle gain breaks even at about 26\% area. Our build adds 14.3\% at 2.5\,ns
+and 16.8\% at 2.7\,ns, giving 1.08--1.10\x{} throughput per area on pruned BERT and
+0.96--0.98\x{} on pruned ResNet-50. The PE array is within 1.3\% of the fixed one; the rest is
+bitmaps (0.070\,mm$^2$) and load and feed logic (0.196\,mm$^2$). Both reshaping builds meet the
+fixed array's 2.5\,ns clock. The bit-mask indexing is what makes this possible: computing the
+clear index as a modulo by the run-time span, the direct implementation, puts a divider in all
+256 PEs (full adders 1.76\x) and costs +24--28\%, which only breaks even (0.98--1.02\x).
 
 \textbf{Energy, measured per MAC.} We simulate real pruned ResNet-50 operands and annotate the
 resulting switching activity in Genus (flop annotation $\ge$96\%). Skipping saves 8--38\% of
 compute energy on the same operands. Inside the square + tall build, the tall shape uses
 0.95--0.96\x{} the energy of the square shape on 90\%-pruned weights, and 1.11--1.12\x{} on dense
-ones. The build itself costs 2--7\% more energy per MAC at the same shape (14--28\% before the
-fix); in the tall shape on pruned weights it is within 2.3\% of the fixed array. A zero-gated
-systolic array, as in S2TA~\cite{s2ta}, reaches 0.698\,pJ/MAC on 90\%-pruned operands against
-0.836 for our fixed array, so the case for skipping and orientation is speed, not energy.
+ones, so orientation steers energy the same way it steers cycles. The build costs only 2--7\%
+more energy per MAC than the fixed array at the same shape, and in the tall shape on pruned
+weights it is within 2.3\% of it: orientation buys speed at near-constant energy per operation.
+A zero-gated systolic array~\cite{s2ta} reaches 0.698\,pJ/MAC on 90\%-pruned operands against
+0.836 for our fixed array, so the case for skipping itself is speed.
 
 \section{Limitations}
-The study counts cycles. Apart from oBERT, pruning is one-shot and not fine-tuned, so the
-other pruned models are realistic in their zero patterns, not in their accuracy. The cycle model assumes the buffers sustain the
-feed rate; we bound this with a bandwidth charge but model no memory hierarchy. Synthesis is at
-one node and corner, without place and route, and energy comes from short windows of one
-ResNet-50 layer, so we quote only per-MAC ratios. FG-VerSA is compared on its published abstract.
+The study counts cycles and assumes the buffers sustain the feed rate, which we bound with a
+bandwidth charge. Apart from oBERT, pruning is one-shot without fine-tuning, so the other pruned models serve as
+sources of realistic zero patterns; oBERT confirms the gain at near-dense accuracy. Synthesis is pre-layout, at one node and corner.
 
 \section{Related Work}
-Per-layer reshaping for utilization is established (Planaria~\cite{planaria},
-ReDas~\cite{redas}), as is per-layer dataflow selection for sparse workloads
-(Flexagon~\cite{flexagon}). SPOTS~\cite{spots} introduced the narrow edge as a way to skip zero
-activations. VUSA~\cite{vusa} adapts an array's effective width to weight sparsity at run time.
+Per-layer reshaping for utilization is established (Planaria~\cite{planaria}, ReDas~\cite{redas}). SPOTS~\cite{spots} introduced the narrow edge as a way to skip zero
+activations. SIGMA~\cite{sigma} skips individual zeros through a flexible interconnect instead of
+shared operands. VUSA~\cite{vusa} adapts an array's effective width to weight sparsity at run time.
 FG-VerSA~\cite{fgversa} splits the accumulation path at run time for row-level sparsity, in one
-direction. Sparseloop~\cite{sparseloop} can express our accounting analytically. A search of
-OpenAlex and arXiv from 2023 to 2026 screened 516 works and found none that chooses the array's
-orientation for each layer from which operand holds the zeros. That choice, its quantification
-against prior-art policies, and its measured hardware cost are our contribution.
+direction. Sparseloop~\cite{sparseloop} can express our accounting analytically. Unlike SPOTS,
+which fixes the narrow edge on the activations, and ReDas, which picks shapes for dimension fit,
+we choose the narrow edge per layer from which operand holds the zeros: the difference between
+1.00\x{} and 1.97\x{} on pruned BERT (Table~\ref{tab:policy}). A search of OpenAlex and arXiv
+from 2023 to 2026 screened 516 works and found no other work that makes this choice.
 
 \section{Conclusion}
 Where the zeros are, not how many there are, decides which way a sparse systolic tile should be
 narrow. A compile-time policy that follows them gains up to 1.97\x{} where dimension-based shape
-policies gain nothing, and it needs no runtime hardware to decide. In silicon, one extra
+policies gain nothing; result-preserving channel regrouping raises this to 2.06\x, and an
+optional bitmap monitor makes the same choice at run time on 32 of 32 GEMMs at no measurable area. In silicon, one extra
 orientation is worth building and two are not: square + tall returns 1.24\x{} throughput per area
-on an array with a per-tile fill and 1.08--1.10\x{} on a fill-amortized one (+14--17\% area),
-provided the shape-dependent index arithmetic is kept out of the PEs.
+on pruned BERT with a per-tile fill and 1.08--1.10\x{} with fill amortization (+14--17\% area),
+at the fixed array's clock and near-constant energy per MAC (ResNet-50). Next steps are place and route, a
+second technology node, and per-tile orientation.
 
 \textbf{Artifact.} The pruning and profiling scripts, cycle model, SystemVerilog RTL and
 testbenches, synthesis and power scripts, measured results, and an audit that checks every

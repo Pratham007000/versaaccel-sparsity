@@ -9,18 +9,38 @@ record of each one, with its source file and command, is
 
 ## Artifact for "Point the Narrow Edge at the Zeros" (VLSI TSA 2027 submission)
 
+**The paper in brief.** On a zero-skipping systolic array a reduction step is skipped only if
+every operand on one tile edge is zero, so the narrow edge should point at the operand that holds
+the zeros. Choosing that orientation per layer at compile time (256 PEs, over a fixed 16×16 tile):
+
+- **1.97×** on 90%-pruned BERT, **1.83×** on the published 90%-sparse oBERT, **1.21×** on
+  90%-pruned ResNet-50; shape policies modelled on SPOTS and ReDas gain 1.00× and 0.99×.
+- Result-preserving output-channel regrouping raises BERT to **2.06×**; the gain holds at 1,024 PEs
+  (1.45×) and on TinyLlama-1.1B pruned to 50% (1.06×).
+- The best choice does not depend on the input (profiled = per-input oracle on every workload);
+  on pruned transformers it is made from the weights alone.
+- Design rule from RTL + 45 nm synthesis: **add one orientation, not two.** Square + tall costs
+  13–14% area at the fixed array's 2.5 ns clock and returns 1.10–1.24× throughput per area on
+  pruned BERT; supporting both orientations costs 35–52% and does not pay (0.93×).
+- An optional bitmap monitor makes the same choice at run time on 32 of 32 GEMMs at no measurable area.
+
 Where each result in the paper comes from. `bash run_all.sh` regenerates everything;
 `python experiments/audit_report_numbers.py` checks every derived number against its source CSV.
 
 | Paper | Script | Result file(s) |
 |:--|:--|:--|
 | Table I, Fig. 2 (policies, per-layer speedup) | `experiments/tile_shape_policies.py`, `paper/make_figures.py` | `results/tile_shape_policies.csv`, `results/tile_shape_policy_totals.csv` |
+| Static rule, per layer | `experiments/tile_shape_prior.py` | `results/tile_shape_rule_layers.csv`, `results/tile_shape_vs_prior.csv` |
+| Channel regrouping (BERT, ResNet-50) | `experiments/tile_geometry.py` | `results/tile_geometry_regroup.csv` |
 | Table I, oBERT row | `experiments/tile_shape_obert.py` | `results/tile_shape_obert.csv` |
 | Table I, TinyLlama rows; channel regrouping | `experiments/llm_tile_shape.py`, `experiments/llm_regroup.py` | `results/llm_*.csv` |
 | Sensitivity (array size, sparsity, bandwidth) | `experiments/tile_shape_sens.py`, `experiments/tile_shape_bandwidth.py` | `results/tile_shape_sens.csv`, `results/tile_shape_bandwidth.csv` |
 | Fig. 1 | `paper/make_figures.py` | `paper/fig_skip.pdf` |
 | RTL (fixed, square + tall, bidirectional) | `idea2_veriflex/rtl/versaaccel_rtl/versaaccel_top.sv` | — |
 | RTL vs cycle accounting | `experiments/reshape_rtl.py`, `experiments/amortise_rtl.py`, `experiments/tile_shape_rtl.py` | `results/reshape_rtl.csv`, `results/reshape_tall_rtl.csv`, `results/amortise_rtl.csv` |
+| Channel regrouping in RTL (48 slices, 0 errors) | `experiments/regroup_rtl.py` | `results/regroup_rtl.csv` |
+| Runtime structure monitor (32 of 32 GEMMs) | `experiments/reshape_rtl.py` | `results/monitor_rtl.csv` |
+| Area and energy anchors (plain systolic array vs TPU, Gemmini, 45 nm floor) | `PROJECT_REPORT.md` §2.10 (external anchors) | `results/genus_batch12_builds.csv` |
 | Table II, Rules 1–3, energy (Cadence Genus, 45 nm) | `syn/genus/run_genus.sh`, `syn/genus/syn_genus.tcl`, parsed by `experiments/genus_batch12.py` | `results/genus_batch1[2-6]_*.csv` |
 
 The index fix of Rule 3 (modulo by the shape's span replaced by a bit mask) is in
@@ -48,8 +68,9 @@ is an independent study of it and is not affiliated with its authors.
    array, while runtime dataflow selection only matters from 16×16 up.
 3. **Two mechanisms exploit the structure:** an exact compile-time channel-reordering rewrite
    (+7.4 / +5.6 pts of skip saving on pruned ResNet-50 / BERT, zero hardware), and a tile
-   orientation chosen by where the zeros are (up to 1.40×; a square + tall array pays per area
-   only on weight-pruned Transformers).
+   orientation chosen by where the zeros are (1.97× on pruned BERT over five 256-PE shapes, 1.40×
+   on the RTL's three; one extra orientation pays per area on weight-pruned Transformers, two do
+   not — see the paper section above).
 4. **The published cost model breaks the MAC lower bound** for two of its four dataflows
    (median 31× / 16× on real layers). Corrected, per-layer selection pays 1.05× overall and
    1.11–1.28× on pruned CNNs — and nothing on Transformers.
@@ -81,7 +102,7 @@ is an independent study of it and is not affiliated with its authors.
 | Fmax, slow corner (0.9 V, 125 °C): VersaAccel / systolic / SIGMA | ~430 / ~475 / ~395 MHz | §7.15 |
 | Cell area at 2.5 ns: VersaAccel / systolic / SIGMA; PE array + networks vs the whole systolic array | 1.867 / 0.945 / 1.551 mm²; 1.20× | §7.15 |
 | Compute-phase energy, dense / 90% pruned: VersaAccel / systolic / SIGMA | 4.20 / 1.89 / 12.78 pJ/MAC; 2.54 / 1.32 / 4.96 | §7.15 |
-| Area cost of fill amortisation / streaming / reshapeable array (square + tall; three shapes) | +4.5% / +2.6% / +20.6%; +43–57% | §7.15 |
+| Area cost of fill amortisation / streaming / reshapeable array (square + tall; three shapes) | +4.5% / +2.6% / +20.6%; +43–57% (square + tall +12.9–16.8% and both orientations +35–52% after the index fix, §2.9i) | §7.15 |
 | Reshaping per area (square + tall at 2.5 ns, Rev 22): pruned BERT / pruned ResNet | 1.24× / 0.99× (was 1.16× / 0.93×, §7.15) | §7.16 |
 | Clock gating (Genus), VersaAccel energy per MAC dense / 90% pruned; area | 3.12 / 1.35 pJ/MAC (−26% / −47%); +3.8% | §7.16 |
 | Six proposed mechanisms (Rev 22): compressed load; structure monitor; grouped skipping; skip-or-gate | load −15.6% / −9.8%, no area; exact shape choice, no area; 1.08–1.21× for +30% area; +2.6–5.2% energy (dropped) | §7.16 |
